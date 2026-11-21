@@ -671,16 +671,19 @@ Keluarkan HANYA JSON:
 `;
   }
 
-  const models = [process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite', 'gemini-3-flash-preview'];
+  const models = [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
   let data = null;
 
   if (apiKey) {
     for (const model of models) {
       try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
         const response = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
           signal: AbortSignal.timeout(20000),
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
@@ -702,14 +705,22 @@ Keluarkan HANYA JSON:
     }
   }
 
-  let rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const geminiParts = data?.candidates?.[0]?.content?.parts || [];
+  let rawText = geminiParts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim() || null;
 
-  // Fallback ke Groq LPU jika Gemini limit (Prioritaskan openai/gpt-oss-120b agar bahasa Indonesia bersih dan tidak halusinasi kata)
+  // Fallback ke Groq LPU jika Gemini limit
   if (!rawText && process.env.GROQ_API_KEY) {
     const groqModels = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b'];
     for (const gModel of groqModels) {
       try {
         console.log(`[AI] Menggunakan Groq LPU (${gModel}) sebagai generator cerita...`);
+        const reqBody = {
+          model: gModel,
+          messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON persis sesuai format.' }],
+          response_format: { type: 'json_object' },
+          temperature: 0.7
+        };
+        if (gModel.includes('qwen')) reqBody.reasoning_effort = 'none';
         const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: {
@@ -717,17 +728,14 @@ Keluarkan HANYA JSON:
             'Content-Type': 'application/json'
           },
           signal: AbortSignal.timeout(20000),
-          body: JSON.stringify({
-            model: gModel,
-            messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON persis sesuai format.' }],
-            response_format: { type: 'json_object' },
-            temperature: 0.7
-          })
+          body: JSON.stringify(reqBody)
         });
         if (groqRes.ok) {
           const groqJson = await groqRes.json();
-          rawText = groqJson.choices?.[0]?.message?.content;
+          rawText = (groqJson.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() || null;
           if (rawText) break;
+        } else {
+          console.warn(`[AI] Groq ${gModel} HTTP ${groqRes.status}`);
         }
       } catch (e) {
         console.warn(`[AI] Fallback Groq ${gModel} gagal:`, e.message);
@@ -766,8 +774,13 @@ Keluarkan HANYA JSON:
     throw new Error('Semua AI provider (Gemini, Groq, OpenRouter) sedang sibuk. Silakan coba lagi.');
   }
 
-  const cleanJson = rawText.replace(/```json/g, '').replace(/```/g, '').trim();
-  const parsed = JSON.parse(cleanJson);
+  let parsed;
+  try {
+    const cleanJson = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```json/gi, '').replace(/```/g, '').trim();
+    parsed = JSON.parse(cleanJson);
+  } catch (e) {
+    throw new Error(`Output JSON AI tidak valid: ${e.message}`);
+  }
 
   let cleanParts = (parsed.story_parts || []).map(p => sanitizeText(p));
 
@@ -810,6 +823,10 @@ Keluarkan HANYA JSON:
       .replace(/^[\s\n\r*_-]+/, '')
       .trim();
   }).filter(Boolean);
+
+  if (cleanParts.length === 0) {
+    throw new Error('Hasil generate cerita kosong setelah sanitasi.');
+  }
 
   // Batasi karakter agar pas di feed Threads:
   // Format A: Maksimal 280 karakter total
@@ -908,13 +925,16 @@ Keluarkan HANYA JSON:
   // 1. Coba Gemini
   const apiKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
   if (apiKey) {
-    const models = [process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite', 'gemini-3-flash-preview'];
+    const models = [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
     for (const m of models) {
       try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent?key=${apiKey}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;
         const res = await fetch(url, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
           signal: AbortSignal.timeout(20000),
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
@@ -923,7 +943,8 @@ Keluarkan HANYA JSON:
         });
         if (res.ok) {
           const jsonRes = await res.json();
-          rawText = jsonRes.candidates?.[0]?.content?.parts?.[0]?.text;
+          const parts = jsonRes.candidates?.[0]?.content?.parts || [];
+          rawText = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim() || null;
           if (rawText) break;
         }
       } catch (e) {
@@ -955,6 +976,31 @@ Keluarkan HANYA JSON:
       }
     } catch (e) {
       console.warn('[AI-Curhat] Groq fallback error:', e.message);
+    }
+  }
+
+  // 3. Fallback OpenRouter
+  if (!rawText && process.env.OPENROUTER_API_KEY) {
+    try {
+      const orRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${process.env.OPENROUTER_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({
+          model: 'openrouter/free',
+          messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON murni.' }],
+          temperature: 0.7
+        })
+      });
+      if (orRes.ok) {
+        const orJson = await orRes.json();
+        rawText = orJson.choices?.[0]?.message?.content;
+      }
+    } catch (e) {
+      console.warn('[AI-Curhat] OpenRouter fallback error:', e.message);
     }
   }
 
@@ -1022,10 +1068,9 @@ Keluarkan HANYA JSON:
         sub_id2: 'curhat_anonim',
         sub_id3: 'story'
       });
-      const contextualAd = generateContextualAd(product, trackedProductUrl);
-      // Sisipkan tepat sebelum slide terakhir
-      const lastIndex = cleanParts.length - 1;
-      cleanParts.splice(lastIndex, 0, contextualAd);
+      // Jaga max 3 slide agar tidak memicu SQLite trg_prevent_banned_4_slides; sisipkan arahan katalog bio ke slide terakhir
+      const lastIdx = cleanParts.length - 1;
+      cleanParts[lastIdx] = `${cleanParts[lastIdx]} (yg nanya kemarin pake ${cleanProductName(product.name)}, udah gue taruh di web bio: ${WEB_CATALOG_URL})`;
     }
   }
 
@@ -1037,7 +1082,8 @@ Keluarkan HANYA JSON:
   }
 
   // Batasi panjang karakter slide agar pas di feed Threads
-  if (cleanParts[0].length > 280) {
+  if (cleanParts.length > 3) cleanParts = cleanParts.slice(0, 3);
+  if (cleanParts[0] && cleanParts[0].length > 280) {
     cleanParts[0] = cleanParts[0].substring(0, 275) + '...';
   }
   cleanParts = cleanParts.map(s => (s.length > 480 ? s.substring(0, 475) + '...' : s));
@@ -1066,6 +1112,7 @@ module.exports = {
   getThematicVibe,
   getAutoTopicTag,
   generateContextualAd,
+  cleanProductName,
   TOPICS,
   TOPICS_CORPORATE,
   TOPICS_KULTUR_DIGITAL,

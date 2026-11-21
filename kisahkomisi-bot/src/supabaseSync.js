@@ -81,6 +81,17 @@ function isSupabaseConfigured() {
   return Boolean(url && key);
 }
 
+function parseUtcTimestamp(ts) {
+  if (!ts) return null;
+  const s = String(ts).trim();
+  // SQLite CURRENT_TIMESTAMP format 'YYYY-MM-DD HH:MM:SS' is UTC
+  const isoCandidate = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)
+    ? s.replace(' ', 'T') + 'Z'
+    : s;
+  const parsed = new Date(isoCandidate);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
 /**
  * Sinkronisasi data SQLite ke Supabase Cloud via REST API
  */
@@ -96,11 +107,13 @@ async function syncStoriesToSupabase(limit = 20) {
 
   try {
     const stories = db.db.prepare(`
-      SELECT s.id, s.title, s.topic, s.slides_json, s.product_name, s.product_url, 
+      SELECT s.id, s.title, s.topic, s.format_type, s.slides_json, s.product_name, s.product_url, 
              s.threads_media_id, s.status, s.published_at, s.created_at,
              COALESCE(si.views, 0) as views,
              COALESCE(si.likes, 0) as likes,
-             COALESCE(si.replies, 0) as replies
+             COALESCE(si.replies, 0) as replies,
+             COALESCE(si.reposts, 0) as reposts,
+             COALESCE(si.quotes, 0) as quotes
       FROM stories s
       LEFT JOIN story_insights si ON s.id = si.story_id
       ORDER BY s.id DESC
@@ -122,18 +135,21 @@ async function syncStoriesToSupabase(limit = 20) {
         id: s.id,
         title: s.title,
         topic: s.topic,
+        format_type: s.format_type || 'story',
         slides: parsedSlides,
         product_name: s.product_name,
         product_url: s.product_url,
         threads_media_id: s.threads_media_id,
         status: s.status,
-        published_at: s.published_at ? new Date(s.published_at).toISOString() : null
+        published_at: parseUtcTimestamp(s.published_at),
+        created_at: parseUtcTimestamp(s.created_at)
       };
     });
 
     const endpoint = `${url.replace(/\/+$/, '')}/rest/v1/stories?on_conflict=id`;
     const res = await fetch(endpoint, {
       method: 'POST',
+      signal: AbortSignal.timeout(15000),
       headers: {
         'apikey': key,
         'Authorization': `Bearer ${key}`,
@@ -149,18 +165,21 @@ async function syncStoriesToSupabase(limit = 20) {
     }
 
     // Sync insights as well
-    const insightsPayload = stories.filter(s => s.views > 0 || s.likes > 0 || s.replies > 0).map(s => ({
+    const insightsPayload = stories.filter(s => s.views > 0 || s.likes > 0 || s.replies > 0 || s.reposts > 0 || s.quotes > 0).map(s => ({
       story_id: s.id,
       threads_media_id: s.threads_media_id,
       views: s.views,
       likes: s.likes,
-      replies: s.replies
+      replies: s.replies,
+      reposts: s.reposts,
+      quotes: s.quotes
     }));
 
     if (insightsPayload.length > 0) {
       const insEndpoint = `${url.replace(/\/+$/, '')}/rest/v1/story_insights?on_conflict=story_id`;
-      await fetch(insEndpoint, {
+      const insRes = await fetch(insEndpoint, {
         method: 'POST',
+        signal: AbortSignal.timeout(15000),
         headers: {
           'apikey': key,
           'Authorization': `Bearer ${key}`,
@@ -169,6 +188,10 @@ async function syncStoriesToSupabase(limit = 20) {
         },
         body: JSON.stringify(insightsPayload)
       });
+      if (!insRes.ok) {
+        const insErr = await insRes.text();
+        console.warn(`[SupabaseSync] Peringatan sync insights (${insRes.status}): ${insErr.substring(0, 150)}`);
+      }
     }
 
     return {

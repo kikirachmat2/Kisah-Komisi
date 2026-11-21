@@ -188,19 +188,7 @@ function initSchema() {
     db.exec(`ALTER TABLE stories ADD COLUMN continuation_parent_media_id TEXT;`);
   } catch (e) {}
 
-  try {
-    db.exec(`ALTER TABLE post_snapshots ADD COLUMN external_replies INTEGER DEFAULT 0;`);
-  } catch (e) {}
-
-  try {
-    db.exec(`ALTER TABLE post_snapshots ADD COLUMN is_backfill INTEGER DEFAULT 0;`);
-  } catch (e) {}
-
-  // Tandai seluruh snapshot awal historis sebagai backfill
-  try {
-    db.exec(`UPDATE post_snapshots SET is_backfill = 1 WHERE recorded_at <= '2026-10-24 05:00:00';`);
-  } catch (e) {}
-
+  // Buat tabel experiment_schedule & post_snapshots DULU sebelum ALTER TABLE migrasi
   db.exec(`
     CREATE TABLE IF NOT EXISTS experiment_schedule (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -227,6 +215,7 @@ function initSchema() {
       external_replies INTEGER DEFAULT 0,
       reposts INTEGER DEFAULT 0,
       quotes INTEGER DEFAULT 0,
+      is_backfill INTEGER DEFAULT 0,
       recorded_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -266,11 +255,24 @@ function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_niche_locked ON niche_analytics(is_locked);
   `);
 
-  // Seed dan sinkronisasi pilar niche (termasuk ekspansi pilar baru)
+  try {
+    db.exec(`ALTER TABLE post_snapshots ADD COLUMN external_replies INTEGER DEFAULT 0;`);
+  } catch (e) {}
+
+  try {
+    db.exec(`ALTER TABLE post_snapshots ADD COLUMN is_backfill INTEGER DEFAULT 0;`);
+  } catch (e) {}
+
+  // Tandai seluruh snapshot awal historis sebagai backfill
+  try {
+    db.exec(`UPDATE post_snapshots SET is_backfill = 1 WHERE recorded_at <= '2026-10-24 05:00:00';`);
+  } catch (e) {}
+
+  // Seed dan sinkronisasi pilar niche (semua eksplorasi terbuka, tidak di-lock ke finansial)
   const expandedNiches = [
-    { tag: 'finansial', label: 'Finansial & In This Economy', locked: 1, reason: 'Pilar Viral: Simulasi Gaji & Realitas Finansial' },
-    { tag: 'krl', label: 'Komuter & Transportasi Publik', locked: 1, reason: 'Pilar Viral: Realitas Jam Sibuk & Perjalanan Kerja' },
-    { tag: 'duniakerja', label: 'Dunia Kerja & Kantor', locked: 1, reason: 'Pilar Utama: Drama Rekan Kantor & Lembur' },
+    { tag: 'finansial', label: 'Finansial & In This Economy', locked: 0, reason: null },
+    { tag: 'krl', label: 'Komuter & Transportasi Publik', locked: 0, reason: null },
+    { tag: 'duniakerja', label: 'Dunia Kerja & Kantor', locked: 0, reason: null },
     { tag: 'remote_tech', label: 'Remote Worker & Tech Lifestyle', locked: 0, reason: null },
     { tag: 'corporate_dilemma', label: 'Dilema Karir & Politik Kantor', locked: 0, reason: null },
     { tag: 'workplace_setup', label: 'Gadget Meja Kerja & Produktivitas', locked: 0, reason: null },
@@ -391,13 +393,16 @@ module.exports = {
     `).all(storyId);
   },
 
-  getPublishedStoriesForSnapshots: () => {
+  getPublishedStoriesForSnapshots: (limitHours = 80, limit = 25) => {
     return db.prepare(`
       SELECT id, title, published_at, threads_media_id, origin, topic_tag, variant
       FROM stories
-      WHERE status = 'published' AND threads_media_id IS NOT NULL
+      WHERE status = 'published'
+        AND threads_media_id IS NOT NULL
+        AND datetime(published_at) >= datetime('now', '-' || ? || ' hours')
       ORDER BY id DESC
-    `).all();
+      LIMIT ?
+    `).all(limitHours, limit);
   },
 
   getExperimentSlot: (dateStr, slotTime) => {
@@ -558,8 +563,13 @@ module.exports = {
     `).run(errorMessage, id);
   },
 
-  // Product bank helper
+  // Product bank helper (epsilon-greedy: 60% pemenang komisi, 40% eksplorasi produk yang jarang dipakai)
   getRandomProduct: (categoriesOrTopic) => {
+    const exploreMode = Math.random() < 0.4;
+    const orderClause = exploreMode
+      ? 'ORDER BY times_used ASC, RANDOM()'
+      : 'ORDER BY COALESCE(total_commission, 0) DESC, times_used ASC, RANDOM()';
+
     let prod = null;
     if (Array.isArray(categoriesOrTopic) && categoriesOrTopic.length > 0) {
       const placeholders = categoriesOrTopic.map(() => 'category LIKE ?').join(' OR ');
@@ -567,14 +577,14 @@ module.exports = {
       prod = db.prepare(`
         SELECT * FROM product_bank 
         WHERE active = 1 AND (${placeholders})
-        ORDER BY COALESCE(total_commission, 0) DESC, times_used ASC, RANDOM() 
+        ${orderClause}
         LIMIT 1
       `).get(...params);
     } else if (typeof categoriesOrTopic === 'string' && categoriesOrTopic.trim()) {
       prod = db.prepare(`
         SELECT * FROM product_bank 
         WHERE active = 1 AND category LIKE ? 
-        ORDER BY COALESCE(total_commission, 0) DESC, times_used ASC, RANDOM() 
+        ${orderClause}
         LIMIT 1
       `).get(`%${categoriesOrTopic}%`);
     }
@@ -583,7 +593,7 @@ module.exports = {
       prod = db.prepare(`
         SELECT * FROM product_bank 
         WHERE active = 1 
-        ORDER BY COALESCE(total_commission, 0) DESC, times_used ASC, RANDOM() 
+        ${orderClause}
         LIMIT 1
       `).get();
     }
@@ -845,8 +855,8 @@ module.exports = {
         text = String(s.slides_json);
       }
 
-      // Ekstraksi nominal gaji (contoh: "Gaji 6 juta", "gaji 5.5 jt", "gaji 1.8jt")
-      const incomeMatch = text.match(/(?:gaji|income)\s*(?:sebesar)?\s*(\d+[,\.]?\d*)\s*(jt|juta|ribu|rb)?/i);
+      // Ekstraksi nominal gaji hanya jika ada satuan uang (jt/juta/ribu/rb) agar "gaji 2 tahun" tidak salah hitung
+      const incomeMatch = text.match(/(?:gaji|income)\s*(?:sebesar)?\s*(\d+[,\.]?\d*)\s*(jt|juta|ribu|rb)\b/i);
       let incomeJt = null;
       if (incomeMatch && incomeMatch[1]) {
         let valStr = incomeMatch[1].replace(',', '.');
@@ -856,8 +866,8 @@ module.exports = {
         incomeJt = Number(val.toFixed(1));
       }
 
-      // Ekstraksi lokasi (contoh: "di Jakarta", "di Jaksel", "di Kuningan")
-      const locationMatch = text.match(/di\s+([A-Z][a-zA-Z\s\/\(\)]+?)(?::|\n|\r|,|\.|$)/);
+      // Ekstraksi lokasi (case-insensitive untuk nama kota lowercase maupun capitalize)
+      const locationMatch = text.match(/\bdi\s+([a-zA-Z][a-zA-Z\s\/\(\)]{1,24}?)(?::|\n|\r|,|\.|$)/i);
       const location = locationMatch ? locationMatch[1].trim() : null;
 
       details.push({
@@ -949,8 +959,8 @@ module.exports = {
       WHERE s.status = 'published' 
         AND s.threads_media_id IS NOT NULL 
         AND s.bumped_at IS NULL
-        AND s.published_at >= datetime('now', '-' || ? || ' hours')
-        AND s.published_at <= datetime('now', '-' || ? || ' hours')
+        AND datetime(s.published_at) >= datetime('now', '-' || ? || ' hours')
+        AND datetime(s.published_at) <= datetime('now', '-' || ? || ' hours')
       ORDER BY COALESCE(si.views, 0) DESC, s.id DESC
       LIMIT 1
     `).get(maxHoursAgo, minHoursAgo);
@@ -1043,8 +1053,8 @@ module.exports = {
     if (Date.now() < expiry) {
       return true;
     }
-    // Expired, auto clear
-    db.prepare(`DELETE FROM app_settings WHERE key = 'META_CIRCUIT_BREAKER_UNTIL'`).run();
+    // Expired, auto clear both timestamp & reason
+    db.prepare(`DELETE FROM app_settings WHERE key IN ('META_CIRCUIT_BREAKER_UNTIL', 'META_CIRCUIT_BREAKER_REASON')`).run();
     return false;
   },
 
@@ -1079,6 +1089,17 @@ module.exports = {
   clearMetaCircuitBreaker: () => {
     db.prepare(`DELETE FROM app_settings WHERE key IN ('META_CIRCUIT_BREAKER_UNTIL', 'META_CIRCUIT_BREAKER_REASON')`).run();
     console.log('[CircuitBreaker] 🟢 Meta Circuit Breaker cleared. System normal.');
+  },
+
+  hasRecentFormatWithinHours: (formatType, hours = 48) => {
+    const row = db.prepare(`
+      SELECT id FROM stories
+      WHERE status IN ('published', 'queued')
+        AND format_type = ?
+        AND datetime(COALESCE(published_at, created_at)) >= datetime('now', '-' || ? || ' hours')
+      LIMIT 1
+    `).get(formatType, Number(hours || 48));
+    return Boolean(row);
   },
 
   getDbPath: () => dbPath

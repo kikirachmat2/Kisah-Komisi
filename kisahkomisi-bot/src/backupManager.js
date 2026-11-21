@@ -11,18 +11,28 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
+const { pipeline } = require('stream/promises');
+const Database = require('better-sqlite3');
 const db = require('./database');
 
 const CANDIDATE_ZURA_DBS = [
   '/home/ubuntu/zura-core/data/zura.db',
+  path.join(__dirname, '../../../Personal AI/data/zura.db'),
   path.join(process.env.HOME || '', 'Documents/Web Develop/Personal AI/data/zura.db')
 ];
 
+function escapeHtml(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /**
- * Membuat file backup terkompresi .gz dari SQLite database
+ * Membuat file backup terkompresi .gz dari SQLite database secara atomik via online backup API
  */
-async function createCompressedBackup(sourceDbPath, label = 'kisahkomisi') {
-  if (!fs.existsSync(sourceDbPath)) {
+async function createCompressedBackup(sourceDbPath, label = 'kisahkomisi', liveBetterSqliteInstance = null) {
+  if (!sourceDbPath || !fs.existsSync(sourceDbPath)) {
     return null;
   }
 
@@ -32,27 +42,41 @@ async function createCompressedBackup(sourceDbPath, label = 'kisahkomisi') {
     fs.mkdirSync(tempDir, { recursive: true });
   }
 
+  const snapshotDbPath = path.join(tempDir, `${label}_snapshot_${nowStr}.db`);
   const destGzPath = path.join(tempDir, `${label}_backup_${nowStr}.db.gz`);
 
-  return new Promise((resolve, reject) => {
-    const readStream = fs.createReadStream(sourceDbPath);
-    const writeStream = fs.createWriteStream(destGzPath);
-    const gzip = zlib.createGzip({ level: 9 });
+  let openedRoDb = null;
+  try {
+    if (liveBetterSqliteInstance && typeof liveBetterSqliteInstance.backup === 'function') {
+      await liveBetterSqliteInstance.backup(snapshotDbPath);
+    } else {
+      openedRoDb = new Database(sourceDbPath, { readonly: true, fileMustExist: true });
+      await openedRoDb.backup(snapshotDbPath);
+      openedRoDb.close();
+      openedRoDb = null;
+    }
 
-    readStream
-      .pipe(gzip)
-      .pipe(writeStream)
-      .on('finish', () => {
-        const stats = fs.statSync(destGzPath);
-        resolve({
-          path: destGzPath,
-          filename: path.basename(destGzPath),
-          sizeKb: Math.round(stats.size / 1024),
-          createdAt: new Date().toISOString()
-        });
-      })
-      .on('error', reject);
-  });
+    await pipeline(
+      fs.createReadStream(snapshotDbPath),
+      zlib.createGzip({ level: 9 }),
+      fs.createWriteStream(destGzPath)
+    );
+
+    const stats = fs.statSync(destGzPath);
+    return {
+      path: destGzPath,
+      filename: path.basename(destGzPath),
+      sizeKb: Math.round(stats.size / 1024),
+      createdAt: new Date().toISOString()
+    };
+  } finally {
+    if (openedRoDb) {
+      try { openedRoDb.close(); } catch (_) {}
+    }
+    try {
+      if (fs.existsSync(snapshotDbPath)) fs.unlinkSync(snapshotDbPath);
+    } catch (_) {}
+  }
 }
 
 /**
@@ -61,7 +85,7 @@ async function createCompressedBackup(sourceDbPath, label = 'kisahkomisi') {
  * @param {string|number} targetChatId - ID Chat tujuan (default War Room Group)
  */
 async function executeDatabaseBackup(telegrafBot, targetChatId = null) {
-  const chatId = targetChatId || process.env.TELEGRAM_GROUP_CHAT_ID || '-5329037538';
+  const chatId = targetChatId || process.env.TELEGRAM_GROUP_CHAT_ID || process.env.TELEGRAM_CHAT_ID;
   if (!telegrafBot || !chatId) {
     console.warn('[Backup] Telegraf bot instance atau chatId belum tersedia.');
     return { success: false, reason: 'missing_bot_or_chat' };
@@ -73,16 +97,16 @@ async function executeDatabaseBackup(telegrafBot, targetChatId = null) {
   const tempFilesToClean = [];
 
   try {
-    // 1. Checkpoint WAL Kisah Komisi DB
+    // 1. Online atomic snapshot Kisah Komisi DB (konsisten dengan WAL)
     db.runMaintenance();
     const kkDbPath = db.getDbPath();
 
     // 2. Compress Kisah Komisi DB
-    const kkBackup = await createCompressedBackup(kkDbPath, 'kisahkomisi');
+    const kkBackup = await createCompressedBackup(kkDbPath, 'kisahkomisi', db.db);
     if (kkBackup) {
       tempFilesToClean.push(kkBackup.path);
-      const captionKK = `📦 <b>AUTO-BACKUP: KISAH KOMISI DATABASE</b>\n\n• <b>File:</b> <code>${kkBackup.filename}</code>\n• <b>Ukuran:</b> ${kkBackup.sizeKb} KB\n• <b>Waktu:</b> ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB\n\n<i>🛡️ Cadangan aman tersimpan di Telegram Cloud (Anti Single-Point-of-Failure VPS).</i>`;
-      
+      const captionKK = `📦 <b>AUTO-BACKUP: KISAH KOMISI DATABASE</b>\n\n• <b>File:</b> <code>${escapeHtml(kkBackup.filename)}</code>\n• <b>Ukuran:</b> ${kkBackup.sizeKb} KB\n• <b>Waktu:</b> ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB\n\n<i>🛡️ Cadangan atomik aman tersimpan di Telegram Cloud.</i>`;
+
       await telegrafBot.telegram.sendDocument(chatId, {
         source: kkBackup.path,
         filename: kkBackup.filename
@@ -94,10 +118,10 @@ async function executeDatabaseBackup(telegrafBot, targetChatId = null) {
       console.log(`[Backup] ✅ Sukses mengirim backup Kisah Komisi DB (${kkBackup.sizeKb} KB) ke Telegram.`);
     }
 
-    // 3. Compress Zura DB jika ada
+    // 3. Compress Zura DB jika ada (skip file 0-byte dummy)
     let zuraDbPath = null;
     for (const p of CANDIDATE_ZURA_DBS) {
-      if (fs.existsSync(p)) {
+      if (fs.existsSync(p) && fs.statSync(p).size > 0) {
         zuraDbPath = p;
         break;
       }
@@ -107,8 +131,8 @@ async function executeDatabaseBackup(telegrafBot, targetChatId = null) {
       const zuraBackup = await createCompressedBackup(zuraDbPath, 'zura_brain');
       if (zuraBackup) {
         tempFilesToClean.push(zuraBackup.path);
-        const captionZura = `🧠 <b>AUTO-BACKUP: ZURA MEMORY & DECISIONS DB</b>\n\n• <b>File:</b> <code>${zuraBackup.filename}</code>\n• <b>Ukuran:</b> ${zuraBackup.sizeKb} KB\n• <b>Waktu:</b> ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB\n\n<i>🛡️ Cadangan memori otonom Zura aman.</i>`;
-        
+        const captionZura = `🧠 <b>AUTO-BACKUP: ZURA MEMORY & DECISIONS DB</b>\n\n• <b>File:</b> <code>${escapeHtml(zuraBackup.filename)}</code>\n• <b>Ukuran:</b> ${zuraBackup.sizeKb} KB\n• <b>Waktu:</b> ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })} WIB\n\n<i>🛡️ Cadangan atomik memori otonom Zura aman.</i>`;
+
         await telegrafBot.telegram.sendDocument(chatId, {
           source: zuraBackup.path,
           filename: zuraBackup.filename
@@ -129,7 +153,7 @@ async function executeDatabaseBackup(telegrafBot, targetChatId = null) {
   } catch (err) {
     console.error('[Backup] ❌ Gagal mengeksekusi backup database:', err.message);
     try {
-      await telegrafBot.telegram.sendMessage(chatId, `🚨 <b>ALERT BACKUP GAGAL:</b>\n\nError: <code>${err.message}</code>`, { parse_mode: 'HTML' });
+      await telegrafBot.telegram.sendMessage(chatId, `🚨 <b>ALERT BACKUP GAGAL:</b>\n\nError: <code>${escapeHtml(err.message)}</code>`, { parse_mode: 'HTML' });
     } catch (e) {}
     return { success: false, error: err.message };
   } finally {

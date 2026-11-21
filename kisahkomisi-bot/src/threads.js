@@ -1,6 +1,20 @@
 const db = require('./database');
 
 const THREADS_API_BASE = 'https://graph.threads.net/v1.0';
+const META_FETCH_TIMEOUT_MS = 15000;
+
+async function safeParseJsonResponse(res) {
+  const rawText = await res.text();
+  try {
+    return JSON.parse(rawText);
+  } catch (_) {
+    return {
+      error: {
+        message: `Non-JSON response (HTTP ${res.status}): ${rawText.slice(0, 150)}`
+      }
+    };
+  }
+}
 
 /**
  * Mengambil token Threads aktif (mengutamakan token terbaru di DB sebelum fallback ke .env)
@@ -8,6 +22,14 @@ const THREADS_API_BASE = 'https://graph.threads.net/v1.0';
 function getActiveAccessToken() {
   const dbToken = db.getSetting('THREADS_ACCESS_TOKEN');
   return dbToken || process.env.THREADS_ACCESS_TOKEN;
+}
+
+function resolveUserId(explicitUserId) {
+  const resolved = explicitUserId || process.env.THREADS_USER_ID || db.getSetting('THREADS_USER_ID');
+  if (!resolved) {
+    throw new Error('THREADS_USER_ID belum dikonfigurasi di .env atau database.');
+  }
+  return resolved;
 }
 
 /**
@@ -19,11 +41,14 @@ async function refreshThreadsToken() {
     throw new Error('Tidak ada access token Threads yang tersedia di database atau .env.');
   }
 
-  const url = `https://graph.threads.net/refresh_access_token?grant_type=th_refresh_token&access_token=${currentToken}`;
-  const res = await fetch(url);
-  const data = await res.json();
+  const url = `https://graph.threads.net/refresh_access_token?grant_type=th_refresh_token`;
+  const res = await fetch(url, {
+    headers: { 'Authorization': `Bearer ${currentToken}` },
+    signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
+  });
+  const data = await safeParseJsonResponse(res);
 
-  if (data.access_token) {
+  if (res.ok && data.access_token) {
     db.setSetting('THREADS_ACCESS_TOKEN', data.access_token);
     db.setSetting('THREADS_TOKEN_REFRESHED_AT', new Date().toISOString());
     console.log(`[Threads] Token berhasil di-refresh otomatis! Berlaku hingga ${data.expires_in} detik ke depan.`);
@@ -38,11 +63,23 @@ async function refreshThreadsToken() {
  * Status yang mungkin: IN_PROGRESS, FINISHED, ERROR, EXPIRED
  */
 async function waitForContainerFinished(containerId, accessToken, maxAttempts = 15) {
-  const statusUrl = `${THREADS_API_BASE}/${containerId}?fields=status,error_message&access_token=${accessToken}`;
+  const statusUrl = `${THREADS_API_BASE}/${containerId}?fields=status,error_message`;
   for (let i = 0; i < maxAttempts; i++) {
     try {
-      const res = await fetch(statusUrl);
-      const data = await res.json();
+      const res = await fetch(statusUrl, {
+        headers: { 'Authorization': `Bearer ${accessToken}` },
+        signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
+      });
+      const data = await safeParseJsonResponse(res);
+      if (data.error) {
+        const code = data.error.code;
+        if (code === 190 || code === 200 || code === 10 || code === 368) {
+          const fatalErr = new Error(`Container check fatal error [${code}]: ${data.error.message}`);
+          fatalErr.metaCode = code;
+          throw fatalErr;
+        }
+        throw new Error(`Container check error: ${data.error.message || JSON.stringify(data.error)}`);
+      }
       if (data.status === 'FINISHED') {
         return true;
       }
@@ -50,7 +87,7 @@ async function waitForContainerFinished(containerId, accessToken, maxAttempts = 
         throw new Error(`Container processing error (${data.status}): ${data.error_message || JSON.stringify(data)}`);
       }
     } catch (e) {
-      if (e.message.includes('Container processing error')) throw e;
+      if (e.metaCode || e.message.includes('Container processing error')) throw e;
       // Abaikan temporary network error saat polling status
     }
     await new Promise(r => setTimeout(r, 1500));
@@ -78,18 +115,16 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
   // Hard limit 500 karakter Meta Threads, amankan di max 485 karakter
   const safeText = text.length > 490 ? text.substring(0, 485) + '...' : text;
 
-  const effectiveUserId = userId || process.env.THREADS_USER_ID || db.getSetting('THREADS_USER_ID') || '28712871241704878';
+  const effectiveUserId = resolveUserId(userId);
   const createContainerUrl = `${THREADS_API_BASE}/${effectiveUserId}/threads`;
   const payload = {
     media_type: 'TEXT',
-    text: safeText,
-    access_token: tokenToUse
+    text: safeText
   };
   if (replyToId) {
     payload.reply_to_id = replyToId;
   }
   if (topicTag && !replyToId) {
-    // Ambil tag pertama jika ada delimiter pipe/koma, bersihkan karakter non-alphanumeric
     const firstTag = String(topicTag).split(/[|,/]/)[0].trim();
     const cleanTag = firstTag.replace(/[^a-zA-Z0-9_]/g, '').substring(0, 50);
     if (cleanTag.length > 0) {
@@ -97,7 +132,6 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
     }
   }
 
-  // Percobaan pembuatan container dengan retry bertingkat (3 kali)
   let containerData = null;
   let lastContainerErr = null;
 
@@ -105,29 +139,30 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
     try {
       const containerRes = await fetch(createContainerUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(15000),
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${tokenToUse}`
+        },
+        signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS),
         body: JSON.stringify(payload)
       });
 
-      const resJson = await containerRes.json();
-      if (resJson.id) {
+      const resJson = await safeParseJsonResponse(containerRes);
+      if (containerRes.ok && resJson.id) {
         containerData = resJson;
         break;
       }
 
-      // Deteksi error fatal Meta & Rate Limits / Spam Blocks
       if (resJson.error) {
         const code = resJson.error.code;
         const subcode = resJson.error.error_subcode;
         const msg = resJson.error.message || 'Unknown Meta API error';
 
-        // Code 4, 17, 32, 613: Rate Limit. Code 368: Spam Block. HTTP 429.
         if (code === 4 || code === 17 || code === 32 || code === 368 || code === 613 || containerRes.status === 429) {
           const tripDuration = code === 368 ? 360 : 120;
           db.tripMetaCircuitBreaker(`Meta API limit/block [${code}]: ${msg}`, tripDuration);
           const fatalErr = new Error(`Meta Circuit Breaker Tripped [${code}]: ${msg}`);
-          fatalErr.metaCode = code;
+          fatalErr.metaCode = code || containerRes.status;
           throw fatalErr;
         }
 
@@ -143,7 +178,6 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
       if (err.metaCode) throw err;
       lastContainerErr = err.message;
     }
-    // Jeda sejenak sebelum retry container
     await new Promise(r => setTimeout(r, 2000 * cAttempt));
   }
 
@@ -151,13 +185,11 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
     throw new Error(`Gagal membuat container Threads setelah 3 percobaan: ${JSON.stringify(lastContainerErr)}`);
   }
 
-  // Tunggu container selesai diproses oleh Meta (status === 'FINISHED')
   const isFinished = await waitForContainerFinished(containerData.id, tokenToUse);
   if (!isFinished) {
     throw new Error(`Threads container ${containerData.id} tidak selesai diproses oleh Meta (status timeout/expired).`);
   }
 
-  // Publish container
   const publishUrl = `${THREADS_API_BASE}/${effectiveUserId}/threads_publish`;
   let publishedId = null;
   let lastError = null;
@@ -166,15 +198,18 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
     try {
       const publishRes = await fetch(publishUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${tokenToUse}`
+        },
+        signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS),
         body: JSON.stringify({
-          creation_id: containerData.id,
-          access_token: tokenToUse
+          creation_id: containerData.id
         })
       });
 
-      const publishData = await publishRes.json();
-      if (publishData.id) {
+      const publishData = await safeParseJsonResponse(publishRes);
+      if (publishRes.ok && publishData.id) {
         publishedId = publishData.id;
         break;
       }
@@ -183,7 +218,14 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
         const code = publishData.error.code;
         const subcode = publishData.error.error_subcode;
         const msg = publishData.error.message || 'Unknown Meta publish error';
-        if (code === 190 || code === 200 || code === 368) {
+        if (code === 4 || code === 17 || code === 32 || code === 368 || code === 613 || publishRes.status === 429) {
+          const tripDuration = code === 368 ? 360 : 120;
+          db.tripMetaCircuitBreaker(`Meta Publish limit/block [${code}]: ${msg}`, tripDuration);
+          const fatalErr = new Error(`Meta Publish Circuit Breaker Tripped [${code}]: ${msg}`);
+          fatalErr.metaCode = code || publishRes.status;
+          throw fatalErr;
+        }
+        if (code === 190 || code === 200) {
           const fatalErr = new Error(`Meta API Publish Fatal Error [${code}${subcode ? '/' + subcode : ''}]: ${msg}`);
           fatalErr.metaCode = code;
           fatalErr.metaSubcode = subcode;
@@ -196,7 +238,6 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
       lastError = err.message;
     }
 
-    // Jeda 2 detik jika container masih antre di antrian publishing Meta
     await new Promise(r => setTimeout(r, 2000));
   }
 
@@ -212,10 +253,13 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
  */
 async function getPublishingLimit(userId, accessToken) {
   const tokenToUse = getActiveAccessToken() || accessToken;
-  const effectiveUserId = userId || process.env.THREADS_USER_ID || db.getSetting('THREADS_USER_ID') || '28712871241704878';
-  const url = `${THREADS_API_BASE}/${effectiveUserId}/threads_publishing_limit?fields=quota_usage,config,reply_quota_usage,reply_config&access_token=${tokenToUse}`;
-  const res = await fetch(url);
-  return await res.json();
+  const effectiveUserId = resolveUserId(userId);
+  const url = `${THREADS_API_BASE}/${effectiveUserId}/threads_publishing_limit?fields=quota_usage,config,reply_quota_usage,reply_config`;
+  const res = await fetch(url, {
+    headers: { 'Authorization': `Bearer ${tokenToUse}` },
+    signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
+  });
+  return await safeParseJsonResponse(res);
 }
 
 /**
@@ -302,7 +346,9 @@ async function publishStoryToThreads(userId, accessToken, story) {
       parentPostId = currentReplyId;
     } catch (err) {
       console.warn(`[Threads] Gagal menyambungkan part ${i + 1}:`, err.message);
-      // Jika satu part gagal, tetap coba sambungkan part berikutnya ke parent terakhir
+      if (err.metaCode || String(err.message).includes('CircuitBreaker')) {
+        break;
+      }
     }
   }
 
@@ -313,7 +359,7 @@ async function publishStoryToThreads(userId, accessToken, story) {
     rootPostId,
     lastPostId: parentPostId,
     replyIds,
-    permalink: officialPermalink || `https://www.threads.net/@${process.env.THREADS_USERNAME || 'kikipunyacerita'}`
+    permalink: officialPermalink || getPostUrl(rootPostId)
   };
 }
 
@@ -322,14 +368,17 @@ async function publishStoryToThreads(userId, accessToken, story) {
  */
 async function getAccountInsights(userId, accessToken) {
   const tokenToUse = getActiveAccessToken() || accessToken;
-  const effectiveUserId = userId || process.env.THREADS_USER_ID || db.getSetting('THREADS_USER_ID') || '28712871241704878';
-  const url = `https://graph.threads.net/v1.0/${effectiveUserId}/threads_insights?metric=views,likes,replies,reposts,quotes&access_token=${tokenToUse}`;
-  const res = await fetch(url);
+  const effectiveUserId = resolveUserId(userId);
+  const url = `${THREADS_API_BASE}/${effectiveUserId}/threads_insights?metric=views,likes,replies,reposts,quotes`;
+  const res = await fetch(url, {
+    headers: { 'Authorization': `Bearer ${tokenToUse}` },
+    signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
+  });
   if (!res.ok) {
     const errText = await res.text();
     throw new Error(`Gagal mengambil account insights: HTTP ${res.status} - ${errText}`);
   }
-  return await res.json();
+  return await safeParseJsonResponse(res);
 }
 
 /**
@@ -337,13 +386,16 @@ async function getAccountInsights(userId, accessToken) {
  */
 async function getMediaInsights(mediaId, accessToken) {
   const tokenToUse = getActiveAccessToken() || accessToken;
-  const url = `https://graph.threads.net/v1.0/${mediaId}/insights?metric=views,likes,replies,reposts,quotes&access_token=${tokenToUse}`;
-  const res = await fetch(url);
+  const url = `${THREADS_API_BASE}/${mediaId}/insights?metric=views,likes,replies,reposts,quotes`;
+  const res = await fetch(url, {
+    headers: { 'Authorization': `Bearer ${tokenToUse}` },
+    signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
+  });
   if (!res.ok) {
     const errText = await res.text();
     throw new Error(`Gagal mengambil media insights: HTTP ${res.status} - ${errText}`);
   }
-  return await res.json();
+  return await safeParseJsonResponse(res);
 }
 
 /**
@@ -356,12 +408,13 @@ async function deletePost(mediaId, accessToken = null) {
   const url = `${THREADS_API_BASE}/${mediaId}`;
   const res = await fetch(url, {
     method: 'DELETE',
+    signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS),
     headers: {
       'Authorization': `Bearer ${tokenToUse}`
     }
   });
 
-  const data = await res.json();
+  const data = await safeParseJsonResponse(res);
   if (!res.ok || data.error) {
     throw new Error(data.error?.message || `Gagal delete post (HTTP ${res.status})`);
   }
@@ -376,9 +429,12 @@ async function fetchPostPermalink(mediaId, accessToken = null) {
   const tokenToUse = getActiveAccessToken() || accessToken;
   if (!tokenToUse) return null;
   try {
-    const res = await fetch(`${THREADS_API_BASE}/${mediaId}?fields=permalink&access_token=${tokenToUse}`);
+    const res = await fetch(`${THREADS_API_BASE}/${mediaId}?fields=permalink`, {
+      headers: { 'Authorization': `Bearer ${tokenToUse}` },
+      signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
+    });
     if (res.ok) {
-      const data = await res.json();
+      const data = await safeParseJsonResponse(res);
       if (data.permalink) return data.permalink;
     }
   } catch (e) {
@@ -409,7 +465,8 @@ function mediaIdToShortcode(mediaId) {
 }
 
 function getPostUrl(mediaId, username = (process.env.THREADS_USERNAME || 'kikipunyacerita')) {
-  return `https://www.threads.net/@${username}`;
+  const code = mediaId ? mediaIdToShortcode(mediaId) : '';
+  return code ? `https://www.threads.net/@${username}/post/${code}` : `https://www.threads.net/@${username}`;
 }
 
 /**
@@ -421,15 +478,18 @@ async function getExternalReplyCount(mediaId, myUsername = (process.env.THREADS_
   const tokenToUse = getActiveAccessToken() || accessToken;
   if (!tokenToUse) return 0;
   try {
-    let url = `${THREADS_API_BASE}/${mediaId}/conversation?fields=id,username&access_token=${tokenToUse}`;
+    let url = `${THREADS_API_BASE}/${mediaId}/conversation?fields=id,username`;
     let externalCount = 0;
     let pageCount = 0;
 
     while (url && pageCount < 5) {
       pageCount++;
-      const res = await fetch(url);
+      const res = await fetch(url, {
+        headers: { 'Authorization': `Bearer ${tokenToUse}` },
+        signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
+      });
       if (!res.ok) break;
-      const json = await res.json();
+      const json = await safeParseJsonResponse(res);
       if (!json.data || !Array.isArray(json.data)) break;
 
       const external = json.data.filter(r => r.username && r.username.toLowerCase() !== myUsername.toLowerCase());

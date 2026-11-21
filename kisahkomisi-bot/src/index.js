@@ -13,6 +13,7 @@ async function processInboxCandidates() {
   if (!fs.existsSync(inboxDir)) return;
 
   try {
+    const { checkContentDeduplication } = require('./editorialBoard');
     const files = fs.readdirSync(inboxDir).filter(f => f.endsWith(".json"));
     for (const file of files) {
       const filePath = path.join(inboxDir, file);
@@ -20,9 +21,23 @@ async function processInboxCandidates() {
         const raw = fs.readFileSync(filePath, "utf8");
         const candidate = JSON.parse(raw);
         if (candidate.title && candidate.slides) {
+          const formatType = candidate.formatType || candidate.format_type || "hot_take";
+          const topic = candidate.topic || candidate.title;
+          const topicTag = candidate.topicTag || candidate.topic_tag || "threads";
+          const dedup = checkContentDeduplication({
+            title: candidate.title,
+            topic,
+            format_type: formatType,
+            slides: candidate.slides
+          });
+          if (!dedup.passed) {
+            console.warn(`[InboxWatcher] Melewati kandidat duplikat ${file}: ${dedup.reason}`);
+            fs.unlinkSync(filePath);
+            continue;
+          }
           const storyId = db.addStoryToQueue({
             title: candidate.title,
-            topic: candidate.topic || "Finansial & Karier",
+            topic,
             slides: candidate.slides,
             productName: candidate.productName || null,
             productUrl: candidate.productUrl || null,
@@ -30,9 +45,11 @@ async function processInboxCandidates() {
             qcScore: candidate.qcScore || 95.0,
             qcNotes: candidate.qcNotes || "Ingested from Zura inbox candidate",
             origin: candidate.origin || "ZURA_AUTO",
-            formatType: candidate.formatType || "financial_breakdown"
+            topicTag,
+            variant: candidate.variant || "A",
+            formatType
           });
-          console.log(`[InboxWatcher] Sukses memindahkan kandidat cerita ${file} ke database sebagai Story #${storyId}`);
+          console.log(`[InboxWatcher] Sukses memindahkan kandidat cerita ${file} ke database sebagai Story #${storyId} (${formatType})`);
           fs.unlinkSync(filePath);
         }
       } catch (err) {
@@ -47,6 +64,8 @@ async function processInboxCandidates() {
 
 const { generateStory, processAnonymousStory } = require('./aiStory');
 const { replenishStockBuffer, produceCuratedStory, auditAffiliateLinks } = require('./editorialBoard');
+const { scanThreadsViralTrends, getActiveViralWaves } = require('./socialRadar');
+const { startFleetHeartbeat, stopFleetHeartbeat, isSystemPaused } = require('./zuraGatekeeper');
 const { 
   trackAllInsights, 
   analyzePerformanceAndStrategize, 
@@ -58,7 +77,8 @@ const {
   getFormatHitRates
 } = require('./growthEngine');
 const { 
-  publishStoryToThreads, 
+  publishStoryToThreads,
+  publishTextPost,
   getPublishingLimit, 
   getActiveAccessToken, 
   refreshThreadsToken,
@@ -84,25 +104,35 @@ if (!token) {
 
 const bot = new Telegraf(token);
 
-// Middleware whitelist user (mendukung user ID angka maupun username @username)
+// Middleware whitelist user (mendukung user ID angka maupun username @username, fail-closed jika kosong)
 const allowedUsers = (process.env.ALLOWED_USERS || '')
   .split(',')
   .map(s => s.trim().replace(/^@/, '').toLowerCase())
   .filter(Boolean);
 
-bot.use(async (ctx, next) => {
-  const fromId = ctx.from ? String(ctx.from.id) : null;
-  const username = ctx.from && ctx.from.username ? ctx.from.username.toLowerCase() : null;
-  
-  if (allowedUsers.length > 0) {
-    const isAllowed = 
-      (fromId && allowedUsers.includes(fromId.toLowerCase())) || 
-      (username && allowedUsers.includes(username));
+const fallbackAdminIds = [
+  process.env.TELEGRAM_ADMIN_CHAT_ID,
+  process.env.TELEGRAM_CHAT_ID,
+  process.env.TELEGRAM_GROUP_CHAT_ID
+]
+  .filter(Boolean)
+  .map(s => String(s).trim().toLowerCase());
 
-    if (!isAllowed) {
-      console.warn(`[Security] Unauthorized access attempt from ID: ${fromId} (@${ctx.from?.username || 'no_username'})`);
-      return ctx.reply('⚠️ Maaf, Anda tidak memiliki akses ke bot Kisah Komisi ini.');
-    }
+bot.use(async (ctx, next) => {
+  const fromId = ctx.from ? String(ctx.from.id).toLowerCase() : null;
+  const chatId = ctx.chat ? String(ctx.chat.id).toLowerCase() : null;
+  const username = ctx.from && ctx.from.username ? ctx.from.username.toLowerCase() : null;
+  const effectiveAllowlist = allowedUsers.length > 0 ? allowedUsers : fallbackAdminIds;
+
+  const isAllowed = effectiveAllowlist.length > 0 && (
+    (fromId && effectiveAllowlist.includes(fromId)) ||
+    (chatId && effectiveAllowlist.includes(chatId)) ||
+    (username && effectiveAllowlist.includes(username))
+  );
+
+  if (!isAllowed) {
+    console.warn(`[Security] Unauthorized access attempt from ID: ${fromId} chat=${chatId} (@${ctx.from?.username || 'no_username'})`);
+    return ctx.reply('⚠️ Maaf, Anda tidak memiliki akses ke bot Kisah Komisi ini.');
   }
 
   // Simpan ID chat admin aktif terakhir agar cron job terjadwal bisa mengirim notifikasi
@@ -1120,8 +1150,8 @@ bot.command('rekap', (ctx) => {
 
 // Command: /veto (Veto Window Controller untuk 6 Slot Harian)
 bot.command('veto', async (ctx) => {
+  const dateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
   const nowWIB = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
-  const dateStr = nowWIB.toISOString().slice(0, 10);
   const currentHour = nowWIB.getHours();
   const currentMin = nowWIB.getMinutes();
   const currentTimeVal = currentHour * 60 + currentMin;
@@ -1294,7 +1324,7 @@ async function recordPeriodicSnapshots() {
   const token = getActiveAccessToken();
   if (!userId || !token) return;
 
-  const published = db.getPublishedStoriesForSnapshots();
+  const published = db.getPublishedStoriesForSnapshots(80, 25);
   const now = Date.now();
 
   for (const story of published) {
@@ -1303,13 +1333,18 @@ async function recordPeriodicSnapshots() {
     if (isNaN(pubTime)) {
       // Fallback: ambil timestamp terbit langsung dari Graph API Threads
       try {
-        const metaRes = await fetch(`https://graph.threads.net/v1.0/${story.threads_media_id}?fields=timestamp&access_token=${token}`);
+        const metaRes = await fetch(`https://graph.threads.net/v1.0/${story.threads_media_id}?fields=timestamp`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(15000)
+        });
         if (metaRes.ok) {
           const metaJson = await metaRes.json();
           if (metaJson.timestamp) {
-            pubTime = new Date(metaJson.timestamp).getTime();
-            // Cache ke database agar tidak perlu fetch API berulang
-            db.db.prepare('UPDATE stories SET published_at = ? WHERE id = ?').run(metaJson.timestamp, story.id);
+            const parsedDate = new Date(metaJson.timestamp);
+            if (!isNaN(parsedDate.getTime())) {
+              pubTime = parsedDate.getTime();
+              db.db.prepare('UPDATE stories SET published_at = ? WHERE id = ?').run(parsedDate.toISOString(), story.id);
+            }
           }
         }
       } catch (e) {}
@@ -1337,18 +1372,28 @@ async function recordPeriodicSnapshots() {
     if (intervalsToCheck.length > 0) {
       try {
         const insUrl = `https://graph.threads.net/v1.0/${story.threads_media_id}/insights?metric=views,likes,replies,reposts,quotes`;
-        const res = await fetch(insUrl, { headers: { Authorization: `Bearer ${token}` } });
-        const json = await res.json();
-        let views = 0, likes = 0, replies = 0, reposts = 0, quotes = 0;
-        if (json.data) {
-          json.data.forEach(m => {
-            if (m.name === 'views') views = m.values?.[0]?.value || 0;
-            if (m.name === 'likes') likes = m.values?.[0]?.value || 0;
-            if (m.name === 'replies') replies = m.values?.[0]?.value || 0;
-            if (m.name === 'reposts') reposts = m.values?.[0]?.value || 0;
-            if (m.name === 'quotes') quotes = m.values?.[0]?.value || 0;
-          });
+        const res = await fetch(insUrl, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(15000)
+        });
+        if (!res.ok) {
+          const errSnippet = await res.text().catch(() => '');
+          console.warn(`[Snapshot] Skip simpan snapshot #${story.id}: Graph API HTTP ${res.status}: ${errSnippet.slice(0, 120)}`);
+          continue;
         }
+        const json = await res.json();
+        if (json.error || !Array.isArray(json.data)) {
+          console.warn(`[Snapshot] Skip simpan snapshot #${story.id}: response insights tidak valid.`);
+          continue;
+        }
+        let views = 0, likes = 0, replies = 0, reposts = 0, quotes = 0;
+        json.data.forEach(m => {
+          if (m.name === 'views') views = m.values?.[0]?.value || 0;
+          if (m.name === 'likes') likes = m.values?.[0]?.value || 0;
+          if (m.name === 'replies') replies = m.values?.[0]?.value || 0;
+          if (m.name === 'reposts') reposts = m.values?.[0]?.value || 0;
+          if (m.name === 'quotes') quotes = m.values?.[0]?.value || 0;
+        });
 
         let externalReplies = 0;
         try {
@@ -1370,16 +1415,25 @@ async function recordPeriodicSnapshots() {
 
 // ==========================================
 // 🛡️ PENGINGAT KEDALUWARSA TOKEN META THREADS
-// Alert dikirim harian jika masa aktif < 15 hari
+// Alert dikirim harian jika umur token >= 50 hari (masa aktif tersisa <= 10 hari)
 // ==========================================
 async function checkTokenExpiryReminder() {
-  const refreshedAtStr = db.getSetting('THREADS_TOKEN_REFRESHED_AT');
-  if (!refreshedAtStr) return;
+  let refreshedAtStr = db.getSetting('THREADS_TOKEN_REFRESHED_AT');
+  if (!refreshedAtStr) {
+    refreshedAtStr = new Date().toISOString();
+    db.setSetting('THREADS_TOKEN_REFRESHED_AT', refreshedAtStr);
+    console.log(`[TokenCheck] Menginisialisasi THREADS_TOKEN_REFRESHED_AT = ${refreshedAtStr}`);
+    return;
+  }
   const refreshedAt = new Date(refreshedAtStr).getTime();
+  if (isNaN(refreshedAt)) {
+    db.setSetting('THREADS_TOKEN_REFRESHED_AT', new Date().toISOString());
+    return;
+  }
   const elapsedDays = (Date.now() - refreshedAt) / (1000 * 86400);
   const remainingDays = Math.max(0, Math.round(60 - elapsedDays));
 
-  if (remainingDays <= 15) {
+  if (elapsedDays >= 50 || remainingDays <= 10) {
     await sendAdminAlert(
       `⚠️ *[PENGINGAT TOKEN THREADS]*\n\n` +
       `Masa aktif token tersisa *${remainingDays} hari lagi* (Refreshed: ${refreshedAtStr.slice(0, 10)}).\n` +
@@ -1389,33 +1443,25 @@ async function checkTokenExpiryReminder() {
 }
 
 // ==========================================
-// 📅 JADWAL 3 SLOT HARIAN BERBASIS DATA EMPIRIS + TROJAN HORSE AFFILIATE
-// 1. Slot 1 (07:30 WIB): Hot Take / Sarkasme Pagi (1-Liner Tajam, 0% Link di Slide 1, Metadata Produk Trojan Horse)
-// 2. Slot 2 (12:15 WIB): Financial Breakdown 1-Slide Bullet (Mesin Viral #1 Avg 13.711 Views, Metadata Produk Trojan Horse)
-// 3. Slot 3 (19:45 WIB - Fase 1): Cliffhanger / Financial Breakdown Prime Time
-//    -> Disundul otomatis oleh ThreadBumper (10:45, 16:00, 23:00 WIB) & Fase 2 (21:00 WIB) dengan Solusi Shopee!
+// 📅 JADWAL 3 SLOT HARIAN BERBASIS TREN VIRAL THREADS + TROJAN HORSE AFFILIATE
+// Seluruh slot mengeksplorasi topik viral lintas niche (tanpa dikunci 1 niche) & dibatasi anti-repetisi 48 jam
 // ==========================================
 const DAILY_SLOTS = [
-  { slotNumber: 1, time: '07:30', vetoTime: '04:30', label: 'SLOT 1 - PAGI PUNCHY (07:30 WIB)', defaultFormat: 'hot_take', targetNicheType: 'locked', hasAffiliate: false },
-  { slotNumber: 2, time: '12:15', vetoTime: '09:15', label: 'SLOT 2 - SIANG FINANCIAL (12:15 WIB)', defaultFormat: 'financial_breakdown', targetNicheType: 'locked', hasAffiliate: false },
-  { slotNumber: 3, time: '19:45', vetoTime: '16:45', label: 'SLOT 3 - MALAM PRIME TIME (19:45 WIB)', defaultFormat: 'financial_breakdown', targetNicheType: 'locked', hasAffiliate: true }
+  { slotNumber: 1, time: '07:30', vetoTime: '04:30', label: 'SLOT 1 - PAGI LIVE WAVE (07:30 WIB)', defaultFormat: 'wave_native', targetNicheType: 'live_wave_only', hasAffiliate: false },
+  { slotNumber: 2, time: '12:15', vetoTime: '09:15', label: 'SLOT 2 - SIANG LIVE WAVE (12:15 WIB)', defaultFormat: 'wave_native', targetNicheType: 'live_wave_only', hasAffiliate: false },
+  { slotNumber: 3, time: '19:45', vetoTime: '16:45', label: 'SLOT 3 - MALAM PRIME WAVE (19:45 WIB)', defaultFormat: 'wave_native', targetNicheType: 'live_wave_only', hasAffiliate: true }
 ];
-
-// Slot organik yang formatnya dipilih Bandit Allocator berdasarkan hit-rate target views
-const ADAPTIVE_SLOT_CANDIDATES = {
-  1: ['hot_take', 'financial_breakdown', 'menfess_spill'],
-  2: ['financial_breakdown', 'hot_take'],
-  3: ['financial_breakdown', 'hot_take', 'cliffhanger_story']
-};
 
 function getSecondAccountAdaptiveLimits() {
   let maxPostsPerDay = 2;
   let enforcedSlideCount = 1;
+  let zeroTopicLock = true;
   try {
     const cfgPaths = [
+      process.env.ZURA_ADAPTIVE_CONFIG_PATH,
       '/home/ubuntu/zura-core/data/zura_adaptive_config.json',
       path.join(__dirname, '../../../Personal AI/data/zura_adaptive_config.json')
-    ];
+    ].filter(Boolean);
     for (const cp of cfgPaths) {
       if (fs.existsSync(cp)) {
         const parsedCfg = JSON.parse(fs.readFileSync(cp, 'utf8'));
@@ -1423,68 +1469,53 @@ function getSecondAccountAdaptiveLimits() {
         if (Number.isFinite(cap) && cap >= 1 && cap <= 3) maxPostsPerDay = cap;
         const slides = Number(parsedCfg?.second_account?.enforced_slide_count);
         if (Number.isFinite(slides) && slides >= 1 && slides <= 5) enforcedSlideCount = slides;
+        if (parsedCfg?.second_account?.zero_topic_lock === false) zeroTopicLock = false;
         break;
       }
     }
   } catch (e) {}
-  return { maxPostsPerDay, enforcedSlideCount };
+  return { maxPostsPerDay, enforcedSlideCount, zeroTopicLock };
 }
 
 /**
- * Menentukan format slot sekali per hari (disimpan agar veto-preview & eksekusi konsisten)
+ * Menentukan format slot — di mode Zura Zero-Topic Takeover selalu mengembalikan 'wave_native'
+ * sehingga topik dan format 100% mengikuti live scraping Threads tervalidasi Zura.
  */
 function resolveSlotFormat(dateStr, slotConf) {
   const key = `SLOT_FORMAT_${dateStr}_${slotConf.time}`;
+  const { enforcedSlideCount, zeroTopicLock } = getSecondAccountAdaptiveLimits();
+  if (zeroTopicLock) {
+    db.setSetting(key, 'wave_native');
+    console.log(`[ZeroTopicTakeover] Slot ${slotConf.slotNumber} (${dateStr}) → format "wave_native" (100% live Threads wave + auto-format Zura)`);
+    return 'wave_native';
+  }
+
   const saved = db.getSetting(key);
-  const { enforcedSlideCount } = getSecondAccountAdaptiveLimits();
-  if (saved && !(enforcedSlideCount === 1 && saved === 'cliffhanger_story')) return saved;
-
-  const { getAdaptiveAffiliateStatus } = require('./growthEngine');
-  const adaptiveStatus = getAdaptiveAffiliateStatus ? getAdaptiveAffiliateStatus() : { allowedSlots: [5], quota: 1, tier: 'BASELINE' };
-  const isAffiliateActive = adaptiveStatus.allowedSlots.includes(slotConf.slotNumber);
-  slotConf.hasAffiliate = isAffiliateActive;
-
-  let fmt = slotConf.defaultFormat || 'financial_breakdown';
-  let candidates = ADAPTIVE_SLOT_CANDIDATES[slotConf.slotNumber] || ['financial_breakdown', 'hot_take', 'menfess_spill'];
-  if (enforcedSlideCount === 1) {
-    candidates = candidates.filter(f => f !== 'cliffhanger_story');
-    if (candidates.length === 0) candidates = ['financial_breakdown', 'hot_take'];
+  if (saved && !(enforcedSlideCount === 1 && saved === 'cliffhanger_story')) {
+    return saved;
   }
-
-  // Cegah Slot 1 dan Slot 2 sama-sama memilih hot_take di hari yang sama
-  if (slotConf.slotNumber === 2) {
-    const slot1Format = db.getSetting(`SLOT_FORMAT_${dateStr}_07:30`);
-    if (slot1Format === 'hot_take') {
-      candidates = candidates.filter(f => f !== 'hot_take');
-      if (candidates.length === 0) candidates = ['financial_breakdown'];
-      fmt = 'financial_breakdown';
-    }
-  }
-
-  try {
-    fmt = chooseAdaptiveFormat(candidates, fmt);
-  } catch (e) {
-    fmt = slotConf.defaultFormat || 'financial_breakdown';
-  }
-
+  const fmt = slotConf.defaultFormat || 'wave_native';
   db.setSetting(key, fmt);
-  console.log(`[BanditAllocator] Slot ${slotConf.slotNumber} (${dateStr}) → format "${fmt}" [TrojanHorse Affiliate Ready]`);
   return fmt;
 }
 
 // ==========================================
-// ⏳ PREPARE & NOTIFY 15-MINUTE VETO WINDOW
-// Dijalankan 15 menit sebelum setiap slot tayang
+// ⏳ PREPARE & NOTIFY 3-HOUR DELIBERATION VETO WINDOW
 // ==========================================
 async function prepareAndNotifyVetoSlot(slotTime, label, slotNumber = null) {
   try {
-    const nowWIB = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
-    const dateStr = nowWIB.toISOString().slice(0, 10);
+    if (isSystemPaused()) {
+      console.warn(`[VetoWindow] Zura Kill-Switch aktif (system_paused = true). Skip staging slot ${label}.`);
+      return;
+    }
+
+    const dateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
     const slotConf = DAILY_SLOTS.find(s => s.time === slotTime) || {
       slotNumber: slotNumber || 1,
+      time: slotTime,
       hasAffiliate: false,
-      defaultFormat: 'single_life_update',
-      targetNicheType: 'locked'
+      defaultFormat: 'hot_take',
+      targetNicheType: 'wave_open'
     };
 
     const { maxPostsPerDay } = getSecondAccountAdaptiveLimits();
@@ -1495,14 +1526,13 @@ async function prepareAndNotifyVetoSlot(slotTime, label, slotNumber = null) {
       return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
     }).length;
     if (todayWibCount >= maxPostsPerDay || (maxPostsPerDay <= 2 && slotConf.slotNumber > maxPostsPerDay)) {
-      console.log(`[VetoWindow] Kuota harian Zura (${maxPostsPerDay} post/hari) sudah terpenuhi atau slot #${slotConf.slotNumber} dinonaktifkan di mode recovery. Skip produksi & veto alert.`);
+      console.log(`[VetoWindow] Kuota harian Zura (${maxPostsPerDay} post/hari) sudah terpenuhi atau slot #${slotConf.slotNumber} dinonaktifkan. Skip produksi & veto alert.`);
       return;
     }
 
     const { getAdaptiveAffiliateStatus } = require('./growthEngine');
-    const adaptiveStatus = getAdaptiveAffiliateStatus ? getAdaptiveAffiliateStatus() : { allowedSlots: [1, 2, 3], quota: 1, tier: 'BASELINE' };
-    const isAffiliateActive = adaptiveStatus.allowedSlots.includes(slotConf.slotNumber);
-    slotConf.hasAffiliate = isAffiliateActive;
+    const adaptiveStatus = getAdaptiveAffiliateStatus ? getAdaptiveAffiliateStatus() : { allowedSlots: [], quota: 0, tier: 'BASELINE' };
+    const isAffiliateActive = Array.isArray(adaptiveStatus.allowedSlots) && adaptiveStatus.allowedSlots.includes(slotConf.slotNumber);
 
     let story = null;
     let storyId = null;
@@ -1519,12 +1549,23 @@ async function prepareAndNotifyVetoSlot(slotTime, label, slotNumber = null) {
       story = db.getNextQueuedStory ? db.getNextQueuedStory(targetFormat) : null;
 
       if (!story) {
+        // Pastikan radar viral Threads segar sebelum memproduksi konten
+        try {
+          const waves = getActiveViralWaves ? getActiveViralWaves() : [];
+          if (!waves || waves.length === 0) {
+            console.log('[VetoWindow] Wave viral kosong/kedaluwarsa, menjalankan scanThreadsViralTrends(false) on-demand...');
+            await scanThreadsViralTrends(false);
+          }
+        } catch (waveErr) {
+          console.warn('[VetoWindow] On-demand wave scan warning:', waveErr.message);
+        }
+
         console.log(`[VetoWindow] Antrean kosong untuk format ${targetFormat}, memproduksi langsung untuk slot ${label}...`);
         const curated = await produceCuratedStory({
           formatType: targetFormat,
-          targetNicheType: slotConf.targetNicheType || 'locked',
+          targetNicheType: slotConf.targetNicheType || 'wave_open',
           variant: 'B',
-          origin: 'fiction',
+          origin: 'trend_wave',
           hasAffiliate: isAffiliateActive,
           withProduct: isAffiliateActive
         });
@@ -1560,7 +1601,8 @@ async function prepareAndNotifyVetoSlot(slotTime, label, slotNumber = null) {
     const formatType = story.format_type || (story.product_url ? 'story_affiliate' : 'hot_take');
 
     let formatBadge = '📖 Cerita Relate + Shopee Affiliate';
-    if (formatType === 'single_life_update') formatBadge = '☕ Life Update Kiki (Real-Time Persona, 0% Iklan)';
+    if (formatType === 'wave_native') formatBadge = '🌊 Live Threads Wave (Auto-Format Zura, 0% Iklan Slide 1)';
+    else if (formatType === 'single_life_update') formatBadge = '☕ Life Update Kiki (Real-Time Persona, 0% Iklan)';
     else if (formatType === 'anonymous_curhat_story') formatBadge = isAffiliateActive ? '📩 Cerita DM Anonim Warganet (Add to thread + Shopee)' : '📩 Cerita DM Anonim Warganet (0% Iklan)';
     else if (formatType === 'hot_take') formatBadge = '🔥 Hot Take (1-Liner Sarcasm & Relatable Truth)';
     else if (formatType === 'menfess_spill') formatBadge = '🗣️ Menfess Spill (Crowdsourcing Reply Magnet)';
@@ -1601,8 +1643,7 @@ async function prepareAndNotifyVetoSlot(slotTime, label, slotNumber = null) {
 // Jitter acak 10-30 menit (600.000 - 1.800.000 ms) agar natural & bebas pola robotik
 // ==========================================
 async function executeScheduledPosting(slotTime, label, slotNumber = null) {
-  const nowWIB = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
-  const dateStr = nowWIB.toISOString().slice(0, 10);
+  const dateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
   const vetoKey = `VETO_SLOT_${dateStr}_${slotTime}`;
 
   // Cek apakah slot ini telah diveto oleh owner
@@ -1645,37 +1686,29 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
     const userId = process.env.THREADS_USER_ID;
     const token = getActiveAccessToken();
 
-    // Cek kuota harian adaptif Zura (2-3 post/hari agar tidak overposting)
-    const { isSystemPaused } = require('./zuraGatekeeper');
+    // Cek kuota harian adaptif Zura (disamakan persis dengan prepareAndNotifyVetoSlot)
     if (isSystemPaused()) {
       console.warn(`[Scheduler] Zura Kill-Switch aktif (system_paused = true). Eksekusi slot #${slotNumber || 1} dibatalkan.`);
       return;
     }
 
-    let maxPostsPerDay = 3;
-    try {
-      const cfgPaths = [
-        '/home/ubuntu/zura-core/data/zura_adaptive_config.json',
-        path.join(__dirname, '../../../Personal AI/data/zura_adaptive_config.json')
-      ];
-      for (const cp of cfgPaths) {
-        if (fs.existsSync(cp)) {
-          const parsedCfg = JSON.parse(fs.readFileSync(cp, 'utf8'));
-          const cap = Number(parsedCfg?.second_account?.max_posts_per_day);
-          if (Number.isFinite(cap) && cap >= 1 && cap <= 3) maxPostsPerDay = cap;
-          break;
-        }
-      }
-    } catch (e) {}
+    const slotConf = DAILY_SLOTS.find(s => s.time === slotTime) || {
+      slotNumber: slotNumber || 1,
+      time: slotTime,
+      hasAffiliate: false,
+      defaultFormat: 'hot_take',
+      targetNicheType: 'wave_open'
+    };
 
+    const { maxPostsPerDay } = getSecondAccountAdaptiveLimits();
     const recentPubs = db.getRecentPublishedStories ? db.getRecentPublishedStories(10) : [];
     const todayWibCount = recentPubs.filter(r => {
       if (!r.published_at) return false;
       const isoUtc = r.published_at.includes('T') ? r.published_at : r.published_at.replace(' ', 'T') + 'Z';
       return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
     }).length;
-    if (todayWibCount >= maxPostsPerDay) {
-      console.warn(`[Scheduler] Kuota harian Zura tercapai (${todayWibCount}/${maxPostsPerDay} post hari ini). Slot ${label} dilewati agar feed fokus kualitas.`);
+    if (todayWibCount >= maxPostsPerDay || (maxPostsPerDay <= 2 && slotConf.slotNumber > maxPostsPerDay)) {
+      console.warn(`[Scheduler] Kuota harian Zura tercapai (${todayWibCount}/${maxPostsPerDay} post) atau slot #${slotConf.slotNumber} nonaktif. Slot ${label} dilewati.`);
       return;
     }
 
@@ -1685,16 +1718,9 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
       return;
     }
 
-    const slotConf = DAILY_SLOTS.find(s => s.time === slotTime) || {
-      slotNumber: slotNumber || 1,
-      hasAffiliate: false,
-      defaultFormat: 'single_life_update'
-    };
-
     const { getAdaptiveAffiliateStatus } = require('./growthEngine');
-    const adaptiveStatus = getAdaptiveAffiliateStatus ? getAdaptiveAffiliateStatus() : { allowedSlots: [1, 2, 3], quota: 1, tier: 'BASELINE' };
-    const isAffiliateActive = adaptiveStatus.allowedSlots.includes(slotConf.slotNumber);
-    slotConf.hasAffiliate = isAffiliateActive;
+    const adaptiveStatus = getAdaptiveAffiliateStatus ? getAdaptiveAffiliateStatus() : { allowedSlots: [], quota: 0, tier: 'BASELINE' };
+    const isAffiliateActive = Array.isArray(adaptiveStatus.allowedSlots) && adaptiveStatus.allowedSlots.includes(slotConf.slotNumber);
 
     let story = null;
     const preparedId = db.getSetting(`PREPARED_STORY_${dateStr}_${slotTime}`);
@@ -1711,29 +1737,43 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
 
     if (!story) {
       console.log(`[Scheduler] Antrean darurat kosong untuk slot ${label}, memproduksi langsung...`);
-      const curated = await produceCuratedStory({
-        formatType: targetFormat,
-        targetNicheType: slotConf.targetNicheType || 'locked',
-        variant: 'B',
-        origin: 'fiction',
-        hasAffiliate: slotConf.hasAffiliate,
-        withProduct: slotConf.hasAffiliate
-      });
-      const storyId = db.addStoryToQueue({
-        title: curated.title,
-        topic: curated.topic,
-        slides: curated.slides,
-        productName: curated.product_name || null,
-        productUrl: curated.product_url || null,
-        scheduledFor: `${dateStr}T${slotTime}:00+07:00`,
-        qcScore: curated.qcScore,
-        qcNotes: curated.qcNotes,
-        origin: curated.origin || 'fiction',
-        topicTag: curated.topic_tag || curated.topicTag || 'curhat',
-        variant: curated.variant || 'B',
-        formatType: curated.format_type || targetFormat
-      });
-      story = db.getStoryById(storyId);
+      try {
+        try {
+          const waves = getActiveViralWaves ? getActiveViralWaves() : [];
+          if (!waves || waves.length === 0) await scanThreadsViralTrends(false);
+        } catch (we) {}
+        const curated = await produceCuratedStory({
+          formatType: targetFormat,
+          targetNicheType: slotConf.targetNicheType || 'wave_open',
+          variant: 'B',
+          origin: 'trend_wave',
+          hasAffiliate: isAffiliateActive,
+          withProduct: isAffiliateActive
+        });
+        const storyId = db.addStoryToQueue({
+          title: curated.title,
+          topic: curated.topic,
+          slides: curated.slides,
+          productName: curated.product_name || null,
+          productUrl: curated.product_url || null,
+          scheduledFor: `${dateStr}T${slotTime}:00+07:00`,
+          qcScore: curated.qcScore,
+          qcNotes: curated.qcNotes,
+          origin: curated.origin || 'trend_wave',
+          topicTag: curated.topic_tag || curated.topicTag || 'threads',
+          variant: curated.variant || 'B',
+          formatType: curated.format_type || targetFormat
+        });
+        story = db.getStoryById(storyId);
+      } catch (jitErr) {
+        console.error(`[Scheduler] JIT produceCuratedStory gagal untuk slot ${label}:`, jitErr.message);
+        await sendAdminAlert(
+          `🚨 *GAGAL PRODUKSI KONTEN JIT (${label})!*\n\n` +
+          `Format: \`${targetFormat}\`\n` +
+          `❌ *Error*: ${jitErr.message}`
+        );
+        return;
+      }
     }
 
     if (!story) {
@@ -1744,20 +1784,10 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
     try {
       const cleanStory = sanitizeStoryBeforePublish(story);
       const slides = cleanStory.slides;
-      const isCliffhangerCandidate = (slotConf.slotNumber === 3 || story.format_type === 'cliffhanger_story') && slides.length > 2;
-
-      let publishSlides = slides;
-      let remainingSlides = [];
-
-      if (isCliffhangerCandidate) {
-        // Phase 1: Publish Slide 1 & 2 only, stopping at cliffhanger
-        let slide2 = slides[1] || '';
-        if (!slide2.includes('lanjut') && !slide2.includes('spill') && !slide2.includes('bawah')) {
-          slide2 += '\n\n(lanjutan cerita gue spill di bawah ya, lagi nunggu krl jalan...)';
-        }
-        publishSlides = [slides[0], slide2];
-        remainingSlides = slides.slice(2);
-      }
+      // Fase 2 cliffhanger cron sedang dinonaktifkan; jangan pernah memotong slide ke orphan pending_cliffhangers
+      const isCliffhangerCandidate = false;
+      const publishSlides = slides;
+      const remainingSlides = [];
 
       const publishResult = await publishStoryToThreads(userId, token, {
         title: cleanStory.title,
@@ -1822,8 +1852,9 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
       console.error(`[Scheduler] Gagal posting konten #${story.id} (${story.title}) slot ${label}:`, err.message);
       db.markStoryFailed(story.id, err.message);
 
-      const isFatal = err.metaCode === 190 || err.metaCode === 200 || err.metaCode === 368 ||
-                      /190|200|368/.test(err.message);
+      const numericMetaCode = Number(err.metaCode);
+      const isFatal = [190, 200, 368].includes(numericMetaCode) ||
+                      /oauth|access token|session has expired|temporarily restricted/i.test(err.message);
 
       if (isFatal) {
         const code = err.metaCode || 'FATAL_META_ERROR';
@@ -2156,10 +2187,9 @@ cron.schedule('30 3 * * *', () => {
 // Memindai headline isu ekonomi/kerja/urban di Detik Finance, Trends ID, & obrolan netizen
 // Menjaga agar antrean topik selalu hangat sebelum slot tayang 07:15, 11:45, 13:15, 17:30, 19:30, 21:45
 // ==========================================
-cron.schedule('10 6,9,11,14,17,19,21 * * *', async () => {
+cron.schedule('10 4,6,9,11,14,17,19,21 * * *', async () => {
   console.log('[WaveChaser] 🌊 Memindai isu tren real-time Indonesia untuk konten Threads...');
   try {
-    const { scanThreadsViralTrends } = require('./socialRadar');
     await scanThreadsViralTrends(true);
   } catch (err) {
     console.warn('[WaveChaser] Gagal memindai isu viral berkala:', err.message);
@@ -2256,7 +2286,8 @@ bot.catch((err, ctx) => {
 // Start Bot
 bot.launch().then(() => {
   console.log('🚀 Kisah Komisi Autopilot Engine AKTIF (Timezone: Asia/Jakarta)!');
-  console.log('[Autopilot] Mode Just-in-Time (JIT) aktif: Konten diproduksi fresh 15 menit sebelum slot tayang.');
+  console.log('[Autopilot] Mode Just-in-Time (JIT) aktif: Konten diproduksi fresh sebelum slot tayang.');
+  try { startFleetHeartbeat(); } catch (e) {}
   processInboxCandidates().catch(e => console.warn('[InboxWatcher Initial Error]:', e.message));
 }).catch(err => {
   console.error('FATAL bot.launch:', err);
@@ -2264,8 +2295,15 @@ bot.launch().then(() => {
 });
 
 // Graceful shutdown
-function gracefulShutdown(signal) {
+async function gracefulShutdown(signal) {
   console.log(`Menangkap ${signal}, menutup dengan aman...`);
+  try {
+    const tasks = cron.getTasks ? cron.getTasks() : null;
+    if (tasks && typeof tasks.forEach === 'function') {
+      tasks.forEach(task => { try { task.stop(); } catch (_) {} });
+    }
+  } catch (e) {}
+  try { await stopFleetHeartbeat(); } catch (e) {}
   try { bot.stop(signal); } catch (e) {}
   try { db.db.close(); } catch (e) {}
   process.exit(0);

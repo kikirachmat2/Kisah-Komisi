@@ -3,32 +3,30 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const db = require('./database');
 const { publishTextPost, getActiveAccessToken } = require('./threads');
-const { consultZuraForBump } = require('./zuraGatekeeper');
+const { consultZuraForBump, isSystemPaused } = require('./zuraGatekeeper');
 
-function getUrgentBumpIds() {
+function getAdaptiveBumpConfig() {
   const candidates = [
+    process.env.ZURA_ADAPTIVE_CONFIG_PATH,
     '/home/ubuntu/zura-core/data/zura_adaptive_config.json',
     path.join(__dirname, '../../../Personal AI/data/zura_adaptive_config.json'),
-    path.join(__dirname, '../../Personal AI/data/zura_adaptive_config.json'),
     path.join(__dirname, '../data/zura_adaptive_config.json')
-  ];
+  ].filter(Boolean);
   for (const cfgPath of candidates) {
     try {
       if (fs.existsSync(cfgPath)) {
         const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-        const ids = parsed?.second_account?.urgent_bump_story_ids;
-        if (Array.isArray(ids)) {
-          return ids.map(Number).filter(Number.isFinite);
-        }
+        const secondCfg = parsed?.second_account || {};
+        const ids = Array.isArray(secondCfg.urgent_bump_story_ids)
+          ? secondCfg.urgent_bump_story_ids.map(Number).filter(Number.isFinite)
+          : [];
+        const surgeThreshold = Number(secondCfg.surge_threshold_views) || 80;
+        return { urgentIds: ids, surgeThreshold };
       }
     } catch (e) {}
   }
-  return [];
+  return { urgentIds: [], surgeThreshold: 80 };
 }
-
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 
 /**
  * Validasi ketat agar teks update tidak buntung / kepotong
@@ -36,26 +34,21 @@ const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 function isValidBump(text) {
   if (!text || typeof text !== 'string') return false;
   const clean = text.trim();
-  if (clean.length < 50 || clean.length > 450) return false;
-  // Wajib punya minimal 8 kata
-  if (clean.split(/\s+/).length < 8) return false;
-  // Wajib diakhiri tanda baca lengkap ATAU URL Shopee Affiliate di akhir kalimat
-  if (!/([.!?]|https?:\/\/\S+)$/i.test(clean)) return false;
-  // Tidak boleh cuma kalimat awalan
+  if (clean.length < 40 || clean.length > 450) return false;
+  if (clean.split(/\s+/).length < 6) return false;
   if (/^(update dikit|btw ada|barusan dapet|banyak yang salfok)\s*:?\s*$/i.test(clean)) return false;
   return true;
 }
 
 /**
- * Generate 1 slide update pendek ala Kiki Rachmat (@kikipunyacerita)
- * untuk menyundul kembali thread yang mulai melandai di feed For You
+ * Generate 1 slide update pendek via Zura Gatekeeper (Fail-Closed: tidak mem-bypass Zura/kill-switch)
  */
 async function generateBumpUpdate(story) {
-  if (process.env.EXPERIMENT_PAUSE_EXTRAS === 'true') {
+  if (process.env.EXPERIMENT_PAUSE_EXTRAS === 'true' || isSystemPaused()) {
+    console.log('[ThreadBumper] Kill-switch atau pause aktif — skip generateBumpUpdate.');
     return null;
   }
 
-  // 1. Prioritaskan konsultasi Zura Gatekeeper untuk update susulan manusiawi & spontan
   try {
     let rootPart = story.title;
     let lastPart = story.topic || '';
@@ -69,9 +62,10 @@ async function generateBumpUpdate(story) {
       } catch (e) {}
     }
 
-    const isSurgeAffiliate = Number(story.views || 0) >= 150 && Boolean(story.product_name);
+    const { surgeThreshold } = getAdaptiveBumpConfig();
+    const isSurgeAffiliate = (Number(story.views || 0) >= surgeThreshold || Number(story.replies || 0) >= 5) && Boolean(story.product_name);
     if (isSurgeAffiliate) {
-      console.log(`[ThreadBumper] 🚀 SURGE KATALOG WEB AKTIF! Thread tembus ${story.views} views. Menyiapkan balasan pengarah opini ke jualan-gue.vercel.app...`);
+      console.log(`[ThreadBumper] 🚀 SURGE KATALOG WEB AKTIF! Thread tembus ${story.views} views / ${story.replies} replies. Menyiapkan balasan pengarah opini...`);
     }
 
     const zuraBump = await consultZuraForBump({
@@ -80,6 +74,7 @@ async function generateBumpUpdate(story) {
       rootPart,
       lastPart,
       views: Number(story.views || 0),
+      replies: Number(story.replies || 0),
       productName: story.product_name || '',
       productUrl: story.product_url || ''
     });
@@ -87,129 +82,12 @@ async function generateBumpUpdate(story) {
     if (zuraBump && isValidBump(zuraBump)) {
       return zuraBump;
     }
+    console.warn('[ThreadBumper] Zura tidak menghasilkan bump valid (offline/veto/paused). Fail-closed: membatalkan bump.');
+    return null;
   } catch (e) {
-    console.warn('[ThreadBumper] Zura bump error, fallback ke LLM generator:', e.message);
+    console.warn('[ThreadBumper] Zura bump error (fail-closed):', e.message);
+    return null;
   }
-
-  const isSurge = Number(story.views || 0) >= 150 && Boolean(story.product_name);
-  const cleanProd = String(story.product_name || '').split(/\s+/).slice(0, 6).join(' ');
-
-  const prompt = isSurge ? `
-Kamu adalah Kiki Rachmat (@kikipunyacerita), kurator dan warganet di Threads (pekerja media 26 tahun di Jakpus).
-DILARANG memanggil diri sendiri "Ki". Tulis layaknya warganet biasa mengetik di kolom reply Threads (huruf kecil santai).
-Utas sebelumnya berjudul: "${story.title}" (Topik: ${story.topic}) dan sedang viral tembus ${story.views} views!
-
-Tugas: Tuliskan SATU (1) balasan susulan santai sebagai problem solver yang menggiring opini pembaca agar sadar perlunya solusi praktis "${cleanProd}" dan mengarahkan ke web katalog bio: jualan-gue.vercel.app (JANGAN taruh link Shopee mentah supaya algoritma tidak nge-drop reach).
-ATURAN SURGE KATALOG WEB:
-1. Hubungkan solusi produk secara 100% masuk akal dengan masalah utama cerita (bandingin borosnya vs hematnya).
-2. Gunakan gaya obrolan santai ("btw ada yg nanya biar gak boros terus...", "buat yg ngalamin hal serupa, kemarin gue pakai ${cleanProd} lumayan kebantu banget, link resminya gue taruh di web bio ya: jualan-gue.vercel.app").
-3. Panjang: 110 - 230 karakter. Huruf kecil santai.
-4. Output HANYA teks balasan langsung tanpa tanda kutip.
-` : `
-Kamu adalah Kiki Rachmat (@kikipunyacerita), kurator dan warganet di Threads. Bio: "Dialy Life Update | In this economy mau nulis cerita orang-orang aja lah | dm aja yak yg mau share cerita anonimnya".
-DILARANG memanggil diri sendiri "Ki". Tulis layaknya warganet biasa mengetik di kolom reply Threads (huruf kecil santai).
-Utas sebelumnya berjudul: "${story.title}" (Topik: ${story.topic}).
-
-Tugas: Tuliskan SATU (1) balasan tindak lanjut netral (1-2 kalimat, panjang 80-160 karakter).
-ATURAN KETAT INTEGRITAS:
-1. DILARANG KERAS mengarang kelanjutan fiktif seolah dapat kabar lanjutan (dilarang bilang 'pelaku nangis', 'dapet kabar baru', dsb).
-2. DILARANG menggunakan klausa palsu seperti 'Banyak yang salfok di komen:'.
-3. Balasan HANYA berupa unek-unek spontan atau celetukan santai manusia seputar dilema thread ini.
-4. Nol link, nol promosi produk.
-5. Output HANYA teks balasan langsung tanpa tanda kutip.
-`;
-
-  // 1. Coba Gemini 2.5 Flash (tanpa thinking tokens agar tidak kepotong)
-  if (GEMINI_API_KEY) {
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite'}:generateContent?key=${GEMINI_API_KEY}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            maxOutputTokens: 600,
-            temperature: 0.75,
-          }
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-        const clean = text ? text.replace(/^["']|["']$/g, '').trim() : '';
-        if (isValidBump(clean)) return clean;
-        console.warn(`[ThreadBumper] Hasil Gemini tidak lolos validasi ("${clean}"), mencoba Groq...`);
-      }
-    } catch (e) {
-      console.warn('[ThreadBumper] Gemini rate limit/error, mencoba Groq...');
-    }
-  }
-
-  // 2. Fallback ke Groq
-  if (GROQ_API_KEY) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${GROQ_API_KEY}`
-        },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          model: 'openai/gpt-oss-120b',
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.75
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.choices?.[0]?.message?.content?.trim();
-        const clean = text ? text.replace(/^["']|["']$/g, '').trim() : '';
-        if (isValidBump(clean)) return clean;
-        console.warn(`[ThreadBumper] Hasil Groq tidak lolos validasi ("${clean}").`);
-      }
-    } catch (e) {
-      console.warn('[ThreadBumper] Groq fallback error:', e.message);
-    }
-  }
-
-  // 3. Fallback ke OpenRouter (Free tier)
-  if (OPENROUTER_API_KEY) {
-    try {
-      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${OPENROUTER_API_KEY}`
-        },
-        signal: AbortSignal.timeout(12000),
-        body: JSON.stringify({
-          model: 'openrouter/free',
-          messages: [{ role: 'user', content: prompt }],
-          max_tokens: 300,
-          temperature: 0.75
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.choices?.[0]?.message?.content?.trim();
-        const clean = text ? text.replace(/^["']|["']$/g, '').trim() : '';
-        if (isValidBump(clean)) return clean;
-        console.warn(`[ThreadBumper] Hasil OpenRouter tidak lolos validasi ("${clean}").`);
-      }
-    } catch (e) {
-      console.warn('[ThreadBumper] OpenRouter fallback error:', e.message);
-    }
-  }
-
-  // Fallback celetukan spontan warganet jika seluruh AI offline
-  const fallbacks = [
-    'update: pas dipikir-pikir lagi situasi kayak gini emang serba salah bgt, tapi makasih banyak buat yang udah sharing pandangannya.',
-    'update: liat obrolan di komen pada rame bahas hal serupa, emang realita sekarang lagi nuntut kita buat ekstra sabar haha.',
-    'btw jujur pas di posisi itu otak beneran nge-freeze ga kepikiran opsi lain, ternyata banyak juga yang pernah ngalamin hal mirip.'
-  ];
-  return fallbacks[Math.floor(Math.random() * fallbacks.length)];
 }
 
 /**
@@ -217,27 +95,34 @@ ATURAN KETAT INTEGRITAS:
  * WAJIB reply ke last_media_id agar terbit sebagai "Add to thread" bersambung, bukan comment reply biasa.
  */
 async function executeThreadBump(userId) {
+  if (isSystemPaused()) {
+    console.log('[ThreadBumper] Kill-switch Zura aktif (system_paused = true), skip bump.');
+    return null;
+  }
+  if (db.isMetaCircuitBreakerActive && db.isMetaCircuitBreakerActive()) {
+    console.log('[ThreadBumper] Meta Circuit Breaker aktif, skip bump.');
+    return null;
+  }
+
   const token = getActiveAccessToken();
   if (!token || !userId) {
     console.log('[ThreadBumper] Kredensial Threads belum lengkap, skip.');
     return null;
   }
 
-  // Real-time Viral Spike Override (>= 150 views atau flagged Zura -> bypass cooldown jadi 15 menit / 0.25 jam)
-  const urgentIds = getUrgentBumpIds();
+  const { urgentIds, surgeThreshold } = getAdaptiveBumpConfig();
   const earlyCandidate = db.getLatestPublishedStoryUnbumped(0.25, 24.0);
   let targetStory = null;
 
   if (
     earlyCandidate &&
-    (Number(earlyCandidate.views || 0) >= 150 || urgentIds.includes(Number(earlyCandidate.id)))
+    (Number(earlyCandidate.views || 0) >= surgeThreshold || Number(earlyCandidate.replies || 0) >= 5 || urgentIds.includes(Number(earlyCandidate.id)))
   ) {
     console.log(
       `[ThreadBumper] 🚀 VIRAL SPIKE OVERRIDE! Cerita #${earlyCandidate.id} (${earlyCandidate.views} views) disundul cepat (<1.5h wait bypassed)!`
     );
     targetStory = earlyCandidate;
   } else {
-    // Normal cooldown: terbit antara 1.5 s/d 24 jam yang lalu dan belum pernah di-bump
     targetStory = db.getLatestPublishedStoryUnbumped(1.5, 24.0);
   }
 
@@ -248,8 +133,9 @@ async function executeThreadBump(userId) {
 
   const bumpViews = Number(targetStory.views || 0);
   const bumpReplies = Number(targetStory.replies || 0);
-  if (bumpViews < 25 && bumpReplies < 1 && !urgentIds.includes(Number(targetStory.id))) {
-    console.log(`[ThreadBumper] Skip bump Cerita #${targetStory.id} (views=${bumpViews}, replies=${bumpReplies} belum mencapai minimum traction 25 views / 1 reply).`);
+  const minTractionViews = Math.max(20, Math.round(surgeThreshold * 0.3));
+  if (bumpViews < minTractionViews && bumpReplies < 1 && !urgentIds.includes(Number(targetStory.id))) {
+    console.log(`[ThreadBumper] Skip bump Cerita #${targetStory.id} (views=${bumpViews}, replies=${bumpReplies} belum mencapai minimum traction ${minTractionViews} views / 1 reply).`);
     return null;
   }
 

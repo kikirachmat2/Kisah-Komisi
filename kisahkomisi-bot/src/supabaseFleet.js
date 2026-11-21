@@ -5,17 +5,30 @@
  * All operations here are non-blocking and fail-safe.
  */
 
-const { Pool } = require('pg');
+let Pool = null;
+try {
+  ({ Pool } = require('pg'));
+} catch (_) {
+  // Optional dependency; mirror degrades cleanly if pg is not installed
+}
 
 let pool = null;
 
+function isConfigured() {
+  return Boolean(Pool && process.env.SUPABASE_DB_PASS);
+}
+
 function getPool() {
+  if (!isConfigured()) {
+    return null;
+  }
   if (!pool) {
     const host = process.env.SUPABASE_DB_HOST || 'aws-0-ap-southeast-1.pooler.supabase.com';
     const port = parseInt(process.env.SUPABASE_DB_PORT || '5432', 10);
     const database = process.env.SUPABASE_DB_NAME || 'postgres';
-    const user = process.env.SUPABASE_DB_USER || 'postgres.zqgzrkuhemknqnlfdgjr';
-    const password = process.env.SUPABASE_DB_PASS || 'ui9nqBbLKqGSv2Px';
+    const user = process.env.SUPABASE_DB_USER || '';
+    const password = process.env.SUPABASE_DB_PASS;
+    if (!user) return null;
 
     pool = new Pool({
       host,
@@ -23,12 +36,11 @@ function getPool() {
       database,
       user,
       password,
-      ssl: { rejectUnauthorized: false },
+      ssl: { rejectUnauthorized: process.env.SUPABASE_DB_SSL_STRICT === 'true' },
       max: 3,
       idleTimeoutMillis: 15000,
       connectionTimeoutMillis: 3000,
     });
-
 
     pool.on('error', (err) => {
       console.warn('[SupabaseFleet] PG Pool warning:', err.message);
@@ -43,6 +55,7 @@ function getPool() {
 async function sendFleetHeartbeat(status = 'ONLINE', metrics = {}) {
   try {
     const p = getPool();
+    if (!p) return false;
     await p.query(`
       INSERT INTO fleet_telemetry (bot_id, bot_name, role, status, last_heartbeat, host, metrics, updated_at)
       VALUES ($1, $2, $3, $4, NOW(), $5, $6, NOW())
@@ -51,7 +64,7 @@ async function sendFleetHeartbeat(status = 'ONLINE', metrics = {}) {
         last_heartbeat = NOW(),
         metrics = EXCLUDED.metrics,
         updated_at = NOW();
-    `, ['threads', 'KisahKomisi Threads Bot', 'CONTENT_CREATOR', status, 'SG1 Cloud', JSON.stringify(metrics)]);
+    `, ['threads', 'KisahKomisi Threads Bot', 'CONTENT_CREATOR', status, process.env.FLEET_HOST_LABEL || 'SG2 Cloud', JSON.stringify(metrics)]);
     return true;
   } catch (err) {
     console.warn('[SupabaseFleet] Failed to send heartbeat:', err.message);
@@ -65,6 +78,7 @@ async function sendFleetHeartbeat(status = 'ONLINE', metrics = {}) {
 async function stageThreadsPost(storyData, slotNumber = 1, slotTime = '19:30') {
   try {
     const p = getPool();
+    if (!p) return null;
     const draftText = Array.isArray(storyData.slides) ? storyData.slides.join('\n\n---\n\n') : String(storyData.slides || '');
     const res = await p.query(`
       INSERT INTO threads_staging (
@@ -116,6 +130,7 @@ async function updateStagingVerdict(stagingId, isApproved, verdictNotes, finalSl
   if (!stagingId) return false;
   try {
     const p = getPool();
+    if (!p) return false;
     const verdict = isApproved ? 'APPROVED' : 'REJECTED';
     const status = isApproved ? 'APPROVED' : 'REJECTED';
     const finalText = Array.isArray(finalSlides) ? finalSlides.join('\n\n---\n\n') : String(finalSlides || '');
@@ -142,6 +157,7 @@ async function updateStagingVerdict(stagingId, isApproved, verdictNotes, finalSl
 async function markPostPublished(stagingId, storyId) {
   try {
     const p = getPool();
+    if (!p) return false;
     await p.query(`
       UPDATE threads_staging
       SET status = 'PUBLISHED', updated_at = NOW()
@@ -163,8 +179,10 @@ async function markPostPublished(stagingId, storyId) {
  * Updates views, likes, replies in Supabase
  */
 async function updatePostMetrics(storyId, views, likes, replies) {
+  if (!storyId) return false;
   try {
     const p = getPool();
+    if (!p) return false;
     await p.query(`
       UPDATE threads_staging
       SET views = $1, likes = $2, replies = $3, updated_at = NOW()
@@ -180,20 +198,34 @@ async function updatePostMetrics(storyId, views, likes, replies) {
 // Background heartbeat every 60 seconds
 let heartbeatInterval = null;
 function startHeartbeat(intervalMs = 60000) {
-  if (heartbeatInterval) return;
+  if (!isConfigured() || heartbeatInterval) return;
   sendFleetHeartbeat('ONLINE', { mem_mb: Math.round(process.memoryUsage().rss / 1024 / 1024) });
   heartbeatInterval = setInterval(() => {
     sendFleetHeartbeat('ONLINE', { mem_mb: Math.round(process.memoryUsage().rss / 1024 / 1024) });
   }, intervalMs);
+  if (typeof heartbeatInterval.unref === 'function') heartbeatInterval.unref();
+}
+
+async function stopHeartbeat() {
+  if (heartbeatInterval) {
+    clearInterval(heartbeatInterval);
+    heartbeatInterval = null;
+  }
+  if (pool) {
+    try { await pool.end(); } catch (_) {}
+    pool = null;
+  }
 }
 
 module.exports = {
+  isConfigured,
   getPool,
   sendFleetHeartbeat,
   stageThreadsPost,
   updateStagingVerdict,
   markPostPublished,
   updatePostMetrics,
-  startHeartbeat
+  startHeartbeat,
+  stopHeartbeat
 };
 

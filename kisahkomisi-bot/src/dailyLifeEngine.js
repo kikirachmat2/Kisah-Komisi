@@ -8,6 +8,90 @@ const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 
+async function callLifeAiJson(prompt) {
+  const gemKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
+  if (gemKey) {
+    try {
+      const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': gemKey
+        },
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.75 }
+        })
+      });
+      if (res.ok) {
+        const d = await res.json();
+        const parts = d.candidates?.[0]?.content?.parts || [];
+        const txt = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim();
+        if (txt) return txt;
+      } else {
+        console.warn(`[LifeEngine] Gemini HTTP ${res.status}`);
+      }
+    } catch (e) {
+      console.warn('[LifeEngine] Gemini error:', e.message);
+    }
+  }
+
+  const groqKey = process.env.GROQ_API_KEY || GROQ_API_KEY;
+  if (groqKey) {
+    try {
+      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${groqKey}`, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({
+          model: 'openai/gpt-oss-120b',
+          messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON persis sesuai format.' }],
+          response_format: { type: 'json_object' },
+          temperature: 0.7
+        })
+      });
+      if (res.ok) {
+        const d = await res.json();
+        const txt = d.choices?.[0]?.message?.content;
+        if (txt) return txt;
+      } else {
+        console.warn(`[LifeEngine] Groq HTTP ${res.status}`);
+      }
+    } catch (e) {
+      console.warn('[LifeEngine] Groq error:', e.message);
+    }
+  }
+
+  const orKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
+  if (orKey) {
+    try {
+      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${orKey}`, 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(20000),
+        body: JSON.stringify({
+          model: 'openrouter/free',
+          messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON murni.' }],
+          temperature: 0.7
+        })
+      });
+      if (res.ok) {
+        const d = await res.json();
+        const txt = d.choices?.[0]?.message?.content;
+        if (txt) return txt;
+      } else {
+        console.warn(`[LifeEngine] OpenRouter HTTP ${res.status}`);
+      }
+    } catch (e) {
+      console.warn('[LifeEngine] OpenRouter error:', e.message);
+    }
+  }
+
+  return null;
+}
+
 /**
  * Mendapatkan konteks waktu, tanggal, siklus gajian, dan kalender hari ini (WIB)
  */
@@ -97,9 +181,15 @@ function getViralCallbackCandidate() {
     if (candidates.length === 0) return null;
 
     // Filter yang belum pernah dijadikan callback dalam 7 hari terakhir
+    const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
     for (const cand of candidates) {
       const isCallbacked = db.getSetting(`CALLBACK_USED_${cand.id}`);
-      if (!isCallbacked) {
+      let recentlyUsed = false;
+      if (isCallbacked) {
+        const ts = new Date(isCallbacked).getTime();
+        recentlyUsed = !Number.isNaN(ts) && (Date.now() - ts) < sevenDaysMs;
+      }
+      if (!recentlyUsed) {
         let firstSlide = '';
         try {
           const parsed = JSON.parse(cand.slides_json);
@@ -202,7 +292,7 @@ PENTING: Tulis mengalir seperti orang ngedumel santai di Threads. JANGAN menulis
   try {
     const { buildCognitiveTuningContext } = require('./growthEngine');
     if (buildCognitiveTuningContext) {
-      cognitiveContext = buildCognitiveTuningContext();
+      cognitiveContext = buildCognitiveTuningContext('single_life_update');
     }
   } catch (e) {}
 
@@ -227,68 +317,19 @@ Keluarkan HANYA JSON:
 }
 `;
 
-  let rawText = null;
-  if (GEMINI_API_KEY) {
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite'}:generateContent?key=${GEMINI_API_KEY}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.75 }
-        })
-      });
-      if (res.ok) {
-        const d = await res.json();
-        rawText = d.candidates?.[0]?.content?.parts?.[0]?.text;
-      }
-    } catch (e) {
-      console.warn('[LifeEngine] Gemini error:', e.message);
-    }
-  }
-
-  if (!rawText && GROQ_API_KEY) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${GROQ_API_KEY}`, 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          model: 'openai/gpt-oss-120b',
-          messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON persis sesuai format.' }],
-          response_format: { type: 'json_object' },
-          temperature: 0.7
-        })
-      });
-      if (res.ok) {
-        const d = await res.json();
-        rawText = d.choices?.[0]?.message?.content;
-      }
-    } catch (e) {
-      console.warn('[LifeEngine] Groq error:', e.message);
-    }
-  }
+  const rawText = await callLifeAiJson(prompt);
 
   let parsed = null;
   if (rawText) {
     try {
-      const cleanJson = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+      const cleanJson = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```json/gi, '').replace(/```/g, '').trim();
       parsed = JSON.parse(cleanJson);
     } catch (e) {}
   }
 
   let slideText = parsed?.slide_text;
   if (!slideText) {
-    if (callbackCandidate) {
-      const cleanTopic = (callbackCandidate.topic || callbackCandidate.title || 'kejadian')
-        .replace(/\(.*?\)/g, '')
-        .trim()
-        .toLowerCase();
-      slideText = `update soal ${cleanTopic} kemarin: ternyata kelanjutannya makin bikin geleng-geleng kepala wkwk. in this economy emang hidup di jakarta serba plot twist.`;
-    } else {
-      slideText = `in this economy energi buat kerja hari ini sisa tipis bgt. baru nyampe meja kantor udah pengen langsung logout laptop wkwk.`;
-    }
+    throw new Error('LifeEngine: semua AI provider gagal menghasilkan single_life_update.');
   }
 
   // Bersihkan kesan kaku AI (paksa lowercase & hapus format catatan kaku)
@@ -298,12 +339,12 @@ Keluarkan HANYA JSON:
     .trim()
     .toLowerCase();
 
-  // Tandai callback telah digunakan jika ada
-  if (callbackCandidate) {
+  // Tandai callback hanya jika mode benar-benar VIRAL_CALLBACK
+  if (mode === 'VIRAL_CALLBACK' && callbackCandidate) {
     db.setSetting(`CALLBACK_USED_${callbackCandidate.storyId}`, new Date().toISOString());
   }
 
-  const topicTag = getAutoTopicTag(parsed?.topic || slideText);
+  const topicTag = (activeWave && activeWave.topic_tag) ? activeWave.topic_tag : getAutoTopicTag(parsed?.topic || slideText);
 
   return {
     title: parsed?.title || 'Life Update Kiki',
@@ -373,7 +414,7 @@ async function generateAnonymousCurhatStory(options = {}) {
   try {
     const { buildCognitiveTuningContext } = require('./growthEngine');
     if (buildCognitiveTuningContext) {
-      cognitiveContext = buildCognitiveTuningContext();
+      cognitiveContext = buildCognitiveTuningContext('anonymous_curhat_story');
     }
   } catch (e) {}
 
@@ -466,82 +507,25 @@ Keluarkan HANYA JSON:
 }
 `;
 
-  let rawText = null;
-  if (GEMINI_API_KEY) {
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite'}:generateContent?key=${GEMINI_API_KEY}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.75 }
-        })
-      });
-      if (res.ok) {
-        const d = await res.json();
-        rawText = d.candidates?.[0]?.content?.parts?.[0]?.text;
-      }
-    } catch (e) {
-      console.warn('[LifeEngine] Gemini error:', e.message);
-    }
-  }
-
-  if (!rawText && GROQ_API_KEY) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${GROQ_API_KEY}`, 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          model: 'openai/gpt-oss-120b',
-          messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON persis sesuai format.' }],
-          response_format: { type: 'json_object' },
-          temperature: 0.7
-        })
-      });
-      if (res.ok) {
-        const d = await res.json();
-        rawText = d.choices?.[0]?.message?.content;
-      }
-    } catch (e) {}
-  }
+  const rawText = await callLifeAiJson(prompt);
 
   let parsed = null;
   if (rawText) {
     try {
-      const cleanJson = rawText.replace(/```json/gi, '').replace(/```/g, '').trim();
+      const cleanJson = rawText.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```json/gi, '').replace(/```/g, '').trim();
       parsed = JSON.parse(cleanJson);
     } catch (e) {}
   }
 
-  let parts = Array.isArray(parsed?.story_parts) ? parsed.story_parts : null;
+  let parts = Array.isArray(parsed?.story_parts) ? parsed.story_parts.slice(0, 3) : null;
   if (!parts || parts.length < 3) {
-    if (storyAngle.type === 'personal') {
-      parts = [
-        `masih gak habis pikir sama kejadian di kantor tadi siang. kerjaan udah beres dari jam 2, eh pas jam 5 kurang 10 menit mendadak disuruh rombak ulang.`,
-        `pas gue tanya bagian mana yang kurang pas, jawabannya cuma 'feel-nya belum dapet'. padahal brief awal dari kemarin juga dia sendiri yang tulis.`,
-        `kalau dapet revisi abstrak kayak gini di jam pulang, mending langsung kerjain malam ini juga atau tinggalin buat besok pagi?`
-      ];
-    } else if (storyAngle.type === 'friend') {
-      parts = [
-        `tadi pas makan siang, temen seruangan gue cerita laptop kantornya abis dipinjem orang divisi sebelah seharian, pas balik malah lemot parah dan file kerjanya berantakan.`,
-        `pas ditanya baik-baik, yang minjem malah santai jawab 'dari awal emang udah berat kok'. padahal jelas-jelas history browsernya penuh situs download gak jelas.`,
-        `kalau diginiin sama rekan kerja sendiri, enaknya langsung lapor ke IT kantor atau tegur keras orangnya langsung ya?`
-      ];
-    } else {
-      parts = [
-        `ada yang cerita di dm, sebut aja si fulan. temen sekosannya hobi bawa pacar nginep tiap akhir pekan dan sering pakai barang dapur tanpa izin.`,
-        `tagihan listrik kosan bulan ini naik 150rb gara-gara AC kamar sebelah nyala terus seharian, tapi pas diajak patungan lebih malah pura-pura gak baca grup.`,
-        `kalau ketemu temen kos yang model gini, mending langsung lapor ibu kos atau ngomong empat mata dulu?\n\n(cerita anonim dari obrolan warganet)`
-      ];
-    }
+    throw new Error('LifeEngine: semua AI provider gagal menghasilkan anonymous_curhat_story.');
   }
 
-  // Sisipkan rekomendasi produk kontekstual Shopee sebelum slide terakhir jika ada
+  // Pertahankan max 3 slide (anti SQLite trigger 4-slide!) — sisipkan katalog produk ke slide terakhir bila aktif
   if (adCopy) {
     const lastIdx = parts.length - 1;
-    parts.splice(lastIdx, 0, adCopy);
+    parts[lastIdx] = `${parts[lastIdx].trim()} (btw link barang terkait udah gue taruh di web bio ya: jualan-gue.vercel.app)`.slice(0, 480);
   }
 
   // Tambahkan credit yang sesuai di slide paling ujung (hanya jika ada credit untuk angle tersebut)
@@ -552,17 +536,17 @@ Keluarkan HANYA JSON:
     }
   }
 
-  const topicTag = getAutoTopicTag(parsed?.topic || scenario);
+  const topicTag = options.topicTag || getAutoTopicTag(parsed?.topic || scenario);
 
   return {
-    title: parsed?.title || (storyAngle.type === 'personal' ? 'Cerita Pribadi Kiki' : (storyAngle.type === 'friend' ? 'Cerita Temen Kantor' : 'Curhat Anonim Warganet')),
+    title: parsed?.title || (storyAngle.type === 'personal' ? 'Cerita Pribadi' : (storyAngle.type === 'friend' ? 'Cerita Tongkrongan' : 'Curhat Anonim Warganet')),
     topic: parsed?.topic || scenario.slice(0, 50),
     slides: parts,
     product_name: product ? product.name : null,
     product_url: trackedUrl,
     variant: 'B',
     origin: storyAngle.origin,
-    format_type: 'story_affiliate',
+    format_type: 'anonymous_curhat_story',
     story_angle: storyAngle.type,
     topicTag: topicTag,
     topic_tag: topicTag,

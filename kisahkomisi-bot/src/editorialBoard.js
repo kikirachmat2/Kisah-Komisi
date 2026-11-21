@@ -83,10 +83,10 @@ function checkContentDeduplication(draft, recentStories = []) {
     };
   }
 
-  // 3. Ekstraksi nominal gaji jika ini format finansial
+  // 3. Ekstraksi nominal gaji hanya jika ada satuan uang eksplisit (jt/juta/ribu/rb)
   let newIncomeJt = null;
   if (newFormat === 'financial_breakdown' || /gaji/i.test(newFullText)) {
-    const m = newFullText.match(/(?:gaji|income)\s*(?:sebesar)?\s*(\d+[,\.]?\d*)\s*(jt|juta|ribu|rb)?/i);
+    const m = newFullText.match(/(?:gaji|income)\s*(?:sebesar)?\s*(\d+[,\.]?\d*)\s*(jt|juta|ribu|rb)\b/i);
     if (m && m[1]) {
       let val = parseFloat(m[1].replace(',', '.'));
       const unit = (m[2] || '').toLowerCase();
@@ -117,7 +117,7 @@ function checkContentDeduplication(draft, recentStories = []) {
 
     // Rule A: Jika format finansial, DILARANG SAMA SEKALI nominal gaji kembar dalam 30 post terakhir!
     if (newIncomeJt !== null && newIncomeJt > 0 && (prev.format_type === 'financial_breakdown' || /gaji/i.test(prevFullText))) {
-      const prevM = prevFullText.match(/(?:gaji|income)\s*(?:sebesar)?\s*(\d+[,\.]?\d*)\s*(jt|juta|ribu|rb)?/i);
+      const prevM = prevFullText.match(/(?:gaji|income)\s*(?:sebesar)?\s*(\d+[,\.]?\d*)\s*(jt|juta|ribu|rb)\b/i);
       if (prevM && prevM[1]) {
         let prevVal = parseFloat(prevM[1].replace(',', '.'));
         const prevUnit = (prevM[2] || '').toLowerCase();
@@ -147,8 +147,7 @@ function checkContentDeduplication(draft, recentStories = []) {
     }
 
     // Rule C: Opening Hook Overlap (Tolak jika kalimat/frasa pembuka mirip >= 38%)
-    // Pengecualian untuk financial_breakdown: pola header terbukti menang ("Gaji X di Y:") diizinkan selama nominal gaji/kota berbeda (sudah dijaga Rule A).
-    const isFinancial = (draft.format_type === 'financial_breakdown') || (prev.format_type === 'financial_breakdown');
+    const isFinancial = (newFormat === 'financial_breakdown') && (prev.format_type === 'financial_breakdown');
     if (!isFinancial) {
       const newHook = (newSlides[0] || '').slice(0, 65).toLowerCase();
       const prevHook = (prevSlides[0] || '').slice(0, 65).toLowerCase();
@@ -214,7 +213,7 @@ async function evaluateStoryWithQC(story) {
     };
   }
 
-  const cognitiveContext = buildCognitiveTuningContext ? buildCognitiveTuningContext() : '';
+  const cognitiveContext = buildCognitiveTuningContext ? buildCognitiveTuningContext(story.format_type) : '';
 
   const evaluationPrompt = `
 Kamu adalah Chief Editor & Kepala Kurator akun Threads viral @kikipunyacerita.
@@ -230,8 +229,8 @@ SLIDES:
 ${slides.map((s, idx) => `[Part ${idx + 1}]: ${s}`).join('\n\n')}
 
 KRITERIA PENILAIAN (Skala 1 - 10):
-1. realism_score: Apakah ini adegan/isu konkret relatable yang dialami orang dewasa/pekerja/warganet Indonesia (kantor, kerjaan, kosan, keluarga, isu viral publik, bos, regulasi)? TOLAK (skor <6) HANYA jika terasa seperti esai opini formal kaku, brosur marketing, atau sinetron fiksi lebay. JANGAN tolak hanya karena tidak ada angka nominal matematika atau bernada emosional/kesal.
-2. human_tone_score: Apakah gaya bahasa 100% natural warganet Threads Indonesia (lu-gue/aku-kamu, ceplas-ceplos, santai, berani, ekspresif)? Boleh emosional, gregetan, atau memakai umpatan wajar khas netizen (anjing, goblok, tolol, ngaco, anjir) asal natural dan bukan bot. TOLAK HANYA jika tercium gaya kaku korporat, memanggil diri sendiri "Ki" seperti bot, atau format AI kaku.
+1. realism_score: Apakah ini adegan/isu konkret relatable yang dialami orang dewasa/pekerja/warganet Indonesia (kantor, kerjaan, kosan, keluarga, lifestyle, relasi, isu viral publik)? TOLAK (skor <6) HANYA jika terasa seperti esai opini formal kaku, brosur marketing, atau sinetron fiksi lebay.
+2. human_tone_score: Apakah gaya bahasa 100% natural warganet Threads Indonesia (lu-gue/aku-kamu, ceplas-ceplos, santai, berani, ekspresif)? TOLAK HANYA jika tercium gaya kaku korporat, memanggil diri sendiri "Ki" seperti bot, atau format AI kaku.
 3. format_pacing_score: Apakah alur cerita ringkas dan padat (slide 1 hook menarik tanpa link, slide lanjutan mengalir)?
 4. affiliate_score: Apakah penempatan rekomendasi produk Shopee (jika ada) terasa natural dan tidak merusak alur? Jika cerita tanpa link bernilai 10, jika ada produk halus bernilai 10.
 5. debate_score: Apakah memancing netizen untuk berdebat, nimbrung, quote, atau curhat di kolom reply tanpa template bot "kalian tim A atau B? spill!"?
@@ -250,7 +249,7 @@ Berikan output HANYA berupa JSON valid persis seperti format ini:
   "curator_note": "Ringkasan penilaian kurator dalam 1-2 kalimat"
 }
 
-Syarat Lolos (approved = true): total_score >= 6.8 dan human_tone >= 6.5. Berikan kebebasan berekspresi penuh bagi suara manusia yang berani, jujur, dan emosional.
+Syarat Lolos (approved = true): total_score >= 7.0 dan human_tone >= 6.5. Berikan kebebasan berekspresi penuh bagi suara manusia yang berani, jujur, dan emosional.
 `;
 
   // 1. Coba QC via Groq (Primary QC LPU ultra-fast)
@@ -278,7 +277,7 @@ Syarat Lolos (approved = true): total_score >= 6.8 dan human_tone >= 6.5. Berika
           const parsed = JSON.parse(content);
           return {
             provider: 'Groq (gpt-oss-120b)',
-            approved: Boolean(parsed.approved && parsed.total_score >= 7.5),
+            approved: Boolean(parsed.approved && Number(parsed.total_score) >= 7.0 && Number(parsed.scores?.human_tone ?? 7) >= 6.5),
             total_score: Number(parsed.total_score) || 8.0,
             scores: parsed.scores || {},
             curator_note: parsed.curator_note || 'Lolos kurasi standar editorial.'
@@ -315,7 +314,7 @@ Syarat Lolos (approved = true): total_score >= 6.8 dan human_tone >= 6.5. Berika
           const parsed = JSON.parse(clean);
           return {
             provider: 'OpenRouter (free)',
-            approved: Boolean(parsed.approved && parsed.total_score >= 7.5),
+            approved: Boolean(parsed.approved && Number(parsed.total_score) >= 7.0 && Number(parsed.scores?.human_tone ?? 7) >= 6.5),
             total_score: Number(parsed.total_score) || 8.0,
             scores: parsed.scores || {},
             curator_note: parsed.curator_note || 'Lolos kurasi standar editorial.'
@@ -330,10 +329,14 @@ Syarat Lolos (approved = true): total_score >= 6.8 dan human_tone >= 6.5. Berika
   // 3. Fallback QC via Gemini Flash (Cadangan handal jika Groq & OpenRouter limit)
   if (GEMINI_API_KEY) {
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite'}:generateContent?key=${GEMINI_API_KEY}`;
+      const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`;
       const geminiRes = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': GEMINI_API_KEY
+        },
         signal: AbortSignal.timeout(10000),
         body: JSON.stringify({
           contents: [{ parts: [{ text: evaluationPrompt }] }],
@@ -345,12 +348,14 @@ Syarat Lolos (approved = true): total_score >= 6.8 dan human_tone >= 6.5. Berika
       });
       if (geminiRes.ok) {
         const gemData = await geminiRes.json();
-        const gemText = gemData.candidates?.[0]?.content?.parts?.[0]?.text;
+        const parts = gemData.candidates?.[0]?.content?.parts || [];
+        const gemText = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim();
         if (gemText) {
-          const parsed = JSON.parse(gemText.trim());
+          const clean = gemText.replace(/```json/gi, '').replace(/```/g, '').trim();
+          const parsed = JSON.parse(clean);
           return {
-            provider: 'Gemini (2.5-flash QC)',
-            approved: Boolean(parsed.approved && parsed.total_score >= 7.5),
+            provider: `Gemini (${geminiModel} QC)`,
+            approved: Boolean(parsed.approved && Number(parsed.total_score) >= 7.0 && Number(parsed.scores?.human_tone ?? 7) >= 6.5),
             total_score: Number(parsed.total_score) || 8.0,
             scores: parsed.scores || {},
             curator_note: parsed.curator_note || 'Lolos kurasi standar editorial.'
@@ -378,9 +383,78 @@ Syarat Lolos (approved = true): total_score >= 6.8 dan human_tone >= 6.5. Berika
   };
 }
 
+function getUsedWaveIdSet() {
+  try {
+    const raw = db.getSetting('USED_LIVE_WAVE_IDS');
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function getActiveSecondExperiment() {
+  const fs = require('fs');
+  const path = require('path');
+  const candidates = [
+    process.env.ZURA_ADAPTIVE_CONFIG_PATH,
+    '/home/ubuntu/zura-core/data/zura_adaptive_config.json',
+    path.join(__dirname, '../../../Personal AI/data/zura_adaptive_config.json'),
+    path.join(__dirname, '../data/zura_adaptive_config.json')
+  ].filter(Boolean);
+  for (const cp of candidates) {
+    try {
+      if (!fs.existsSync(cp)) continue;
+      const parsed = JSON.parse(fs.readFileSync(cp, 'utf8'));
+      const sec = parsed?.second_account || {};
+      const exp = sec.active_experiment;
+      if (exp && exp.status === 'ACTIVE') return exp;
+      if (Array.isArray(sec.preferred_delivery_formats) || sec.wave_selection_mode) {
+        return {
+          experiment_id: 'ACTIVE_LEVERS',
+          preferred_delivery_formats: sec.preferred_delivery_formats || [],
+          wave_selection_mode: sec.wave_selection_mode || 'peak_velocity'
+        };
+      }
+      break;
+    } catch (_) {}
+  }
+  return null;
+}
+
+function rankWavesByExperiment(waves = [], activeExp = null) {
+  const mode = activeExp?.wave_selection_mode || 'peak_velocity';
+  const prefFmts = new Set(Array.isArray(activeExp?.preferred_delivery_formats) ? activeExp.preferred_delivery_formats : []);
+  const scoreWave = (w) => {
+    const dna = w.delivery_dna || {};
+    const estViews = Number(w.estimated_views || 0);
+    const ratio = Number(dna.reply_to_like_ratio || (Number(w.replies || 0) / Math.max(1, Number(w.likes || 0))));
+    let baseScore;
+    if (mode === 'high_reply_ratio') {
+      baseScore = (ratio * 100) * Math.log10(estViews + 10);
+    } else if (mode === 'fresh_breakout') {
+      baseScore = Number(w.freshness_score || estViews);
+    } else {
+      baseScore = Number(w.wave_score || estViews);
+    }
+    const fmtBoost = prefFmts.has(dna.observed_format) ? 1.4 : 1.0;
+    return baseScore * fmtBoost;
+  };
+  return [...waves].sort((a, b) => scoreWave(b) - scoreWave(a));
+}
+
+function recordUsedWaveId(waveId) {
+  if (!waveId) return;
+  try {
+    const prev = getUsedWaveIdSet().filter(id => id !== waveId);
+    const updated = [waveId, ...prev].slice(0, 50);
+    db.setSetting('USED_LIVE_WAVE_IDS', JSON.stringify(updated));
+  } catch (_) {}
+}
+
 /**
- * Menghasilkan 1 cerita terkurasi yang telah lolos QC Dewan Redaksi.
- * Mengulang maksimal 2 kali bila draf awal ditolak.
+ * Menghasilkan 1 konten terkurasi (@kikipunyacerita) berbasis 100% live Threads wave tervalidasi Zura.
+ * Zero topik baku, zero materi statis, fail-closed jika tidak ada wave segar.
  */
 async function produceCuratedStory(options = null) {
   let storyOpts = {};
@@ -390,282 +464,204 @@ async function produceCuratedStory(options = null) {
     storyOpts = { ...options };
   }
 
-  if (!storyOpts.topic) {
-    const recentTopics = db.getRecentStoryTopics ? db.getRecentStoryTopics(12) : [];
-    
-    // 1. Tentukan pilar niche (Locked vs Explore)
-    let targetNiche = storyOpts.topicTag || storyOpts.topic_tag || null;
-    if (!targetNiche) {
-      if (storyOpts.targetNicheType === 'locked') {
-        const lockedList = db.getLockedNiches();
-        if (lockedList.length > 0) {
-          targetNiche = lockedList[Math.floor(Math.random() * lockedList.length)];
-        }
-      } else if (storyOpts.targetNicheType === 'explore') {
-        const exploringList = db.getExploringNiches();
-        if (exploringList.length > 0) {
-          targetNiche = exploringList[0]; // paling lama belum diuji
-        }
-      }
-    }
-
-    if (!targetNiche) {
-      const isLockedTurn = Math.random() < 0.5;
-      const pool = isLockedTurn ? db.getLockedNiches() : db.getExploringNiches();
-      targetNiche = (pool && pool.length > 0) ? pool[Math.floor(Math.random() * pool.length)] : 'finansial';
-    }
-
-    storyOpts.topicTag = targetNiche;
-    try { db.recordNichePostUsage(targetNiche); } catch (e) {}
-
-    // 2. Prioritas Tertinggi: Algorithmic Wave-Chaser (Tunggangi Isu Tren Real-time Indonesia Tanpa Guardrail)
-    let pickedWave = null;
-    try {
-      const activeWaves = getActiveViralWaves ? getActiveViralWaves() : [];
-      const freshWaves = (activeWaves || []).filter(
-        w => !recentTopics.some(rt => rt.toLowerCase().includes((w.headline || w.title || '').toLowerCase().slice(0, 18)))
-      );
-      if (freshWaves.length > 0 && (targetNiche === 'radar_viral' || Math.random() < 0.85)) {
-        pickedWave = freshWaves[Math.floor(Math.random() * freshWaves.length)];
-        storyOpts.viralWave = pickedWave;
-        storyOpts.topic = pickedWave.topic;
-        storyOpts.theme = pickedWave.topic;
-        if (pickedWave.topic_tag) {
-          targetNiche = pickedWave.topic_tag;
-          storyOpts.topicTag = targetNiche;
-        }
-        if (!storyOpts.formatType && pickedWave.suggested_format) {
-          storyOpts.formatType = pickedWave.suggested_format;
-        }
-        console.log(`[EditorialBoard] 🌊 MENUNGGANGI GELOMBANG VIRAL REAL-TIME: "${pickedWave.title}" (${pickedWave.headline || ''})`);
-      }
-    } catch (e) {
-      console.warn('[EditorialBoard] Gagal cek gelombang viral:', e.message);
-    }
-
-    if (!storyOpts.topic) {
-      // 2a. Prioritaskan Topik Dinamis hasil Self-Tuning AI Chief Strategist (65% probabilitas jika tersedia & belum pernah dipakai)
-      const adaptive = getAdaptivePriorityTopics ? getAdaptivePriorityTopics() : { generatedTopics: [], priorityBankTopics: [] };
-      const freshGenerated = (adaptive.generatedTopics || []).filter(
-        t => !recentTopics.some(rt => rt.toLowerCase().includes(t.toLowerCase().slice(0, 22)))
-      );
-      const freshPriorityBank = (adaptive.priorityBankTopics || []).filter(
-        t => !recentTopics.some(rt => rt.toLowerCase().includes(t.toLowerCase().slice(0, 22)))
-      );
-
-      if (freshGenerated.length > 0 && Math.random() < 0.65) {
-        storyOpts.topic = freshGenerated[Math.floor(Math.random() * freshGenerated.length)];
-        storyOpts.theme = storyOpts.topic;
-        console.log(`[EditorialBoard] 🧠 Menggunakan topik sintesis Self-Tuning AI: "${storyOpts.topic}"`);
-      } else if (freshPriorityBank.length > 0 && Math.random() < 0.55) {
-        storyOpts.topic = freshPriorityBank[Math.floor(Math.random() * freshPriorityBank.length)];
-        storyOpts.theme = storyOpts.topic;
-        console.log(`[EditorialBoard] 🎯 Menggunakan topik prioritas strategi: "${storyOpts.topic}"`);
-      } else {
-        // Filter topik sesuai niche yang dipilih
-        let nicheMatchingTopics = [];
-        if (targetNiche === 'finansial') {
-          nicheMatchingTopics = TOPICS.filter(t => /gaji|slip|uang|biaya|ekonomi|kantor/i.test(t));
-        } else if (targetNiche === 'krl') {
-          nicheMatchingTopics = [
-            'Drama KRL Jam Sibuk 7 Pagi (Desak-desakan Stasiun Manggarai vs emosi bawaan kantor)',
-            'Naik Transportasi Publik vs Cicilan Motor (Realitas biaya harian komuter Jabodetabek)',
-            'Drama Ojol vs Jalan Kaki Menuju Stasiun (Ngejar kereta pagi tapi kejebak macet gang sempit)'
-          ];
-        } else if (targetNiche === 'remote_tech') {
-          nicheMatchingTopics = TOPICS.filter(t => /remote|wfh|freelance|client|coding|timezone/i.test(t));
-        } else if (targetNiche === 'corporate_dilemma') {
-          nicheMatchingTopics = TOPICS.filter(t => /politik kantor|promosi|paklaring|revisi|atasan arogan|sikut/i.test(t));
-        } else if (targetNiche === 'workplace_setup') {
-          nicheMatchingTopics = TOPICS.filter(t => /setup|mouse|keyboard|monitor|meja|ergonomic|kabel/i.test(t));
-        } else if (targetNiche === 'kultur_digital') {
-          nicheMatchingTopics = TOPICS.filter(t => /fomo|iphone|subscription|netflix|paylater|doomscrolling|split bill|konser/i.test(t));
-        } else if (targetNiche === 'adulting_taboo') {
-          nicheMatchingTopics = TOPICS.filter(t => /warisan|tabungan nikah|resepsi|tulang punggung|sakit|mertua/i.test(t));
-        } else if (targetNiche === 'etika_karier') {
-          nicheMatchingTopics = TOPICS.filter(t => /nepotisme|quiet firing|whistleblower|tenggo|kredit proyek|sp siluman|mikromajemen/i.test(t));
-        } else if (targetNiche === 'perantauan_daerah') {
-          nicheMatchingTopics = TOPICS.filter(t => /rantau|bali|mudik|kampung|daerah|lu-gue|gegar/i.test(t));
-        } else if (targetNiche === 'duniakerja') {
-          nicheMatchingTopics = TOPICS.filter(t => /magang|lembur|hrd|bos|cuti|gaji|karyawan|resign|meeting/i.test(t));
-        } else if (targetNiche === 'anakkos') {
-          nicheMatchingTopics = TOPICS.filter(t => /kos|kontrakan|token listrik|teman sekamar|kamar|shower/i.test(t));
-        } else if (targetNiche === 'relasi' || targetNiche === 'keluarga') {
-          nicheMatchingTopics = TOPICS.filter(t => /pacar|pasangan|kencan|mertua|suami|istri|ipar|nikah|kondangan/i.test(t));
-        } else if (targetNiche === 'receh' || targetNiche === 'halreceh') {
-          nicheMatchingTopics = TOPICS.filter(t => /parkir|shower|headset|sandal|laptop|charger|ojol|permen/i.test(t));
-        } else if (targetNiche === 'hobi' || targetNiche === 'hobirandom') {
-          nicheMatchingTopics = TOPICS.filter(t => /padel|running|monstera|kopi|v60|lego|gundam|thrift/i.test(t));
-        } else if (targetNiche === 'berseri') {
-          nicheMatchingTopics = TOPICS.filter(t => /part 1|obrolan kasus|misteri temen|skandal/i.test(t));
-        } else if (targetNiche === 'rumahtangga') {
-          nicheMatchingTopics = TOPICS.filter(t => /tetangga|pagar|arisan|komplek|sampah/i.test(t));
-        }
-
-        const freshNiche = nicheMatchingTopics.filter(t => !recentTopics.some(rt => rt.toLowerCase().includes(t.toLowerCase().slice(0, 20))));
-        if (freshNiche.length > 0) {
-          storyOpts.topic = freshNiche[Math.floor(Math.random() * freshNiche.length)];
-          console.log(`[EditorialBoard] Menggunakan topik pilar niche "${targetNiche}": "${storyOpts.topic}"`);
-        } else {
-          const freshTopics = TOPICS.filter(t => !recentTopics.some(rt => rt.toLowerCase().includes(t.toLowerCase().slice(0, 20))));
-          if (freshTopics.length > 0) {
-            storyOpts.topic = freshTopics[Math.floor(Math.random() * freshTopics.length)];
-          }
-        }
-      }
-    }
+  let formatType = storyOpts.formatType || storyOpts.format_type || 'wave_native';
+  // Enforce zero-topic live wave mode unless caller explicitly supplies a non-wave manual topic/format for legacy testing
+  const useZeroTopicLiveWave = (formatType === 'wave_native') || (!storyOpts.topic && !storyOpts.manualFormatLock);
+  if (useZeroTopicLiveWave) {
+    formatType = 'wave_native';
   }
 
-  let formatType = storyOpts.formatType || storyOpts.format_type;
-  if (!formatType) {
-    formatType = (storyOpts.hasAffiliate !== false) ? 'story_affiliate' : 'menfess_spill';
-  } else if (formatType === 'story_affiliate' && storyOpts.hasAffiliate === false) {
-    formatType = 'menfess_spill';
-  }
   const recentStories = [
     ...(storyOpts.inMemoryRecent || []),
     ...(db.getRecentStoriesForDeduplication ? db.getRecentStoriesForDeduplication(40) : [])
   ];
 
+  if (formatType === 'wave_native') {
+    const { generateMixedPost } = require('./contentMixer');
+    let waves = getActiveViralWaves ? getActiveViralWaves() : [];
+    if (!waves || waves.length === 0) {
+      waves = await scanThreadsViralTrends(false);
+    }
+
+    const usedIds = new Set(getUsedWaveIdSet());
+    const recentTopics = db.getRecentStoryTopics ? db.getRecentStoryTopics(25) : [];
+
+    const filterFreshWaves = (pool) => (pool || []).filter(w => {
+      if (!w || !(w.source_snippet || w.headline)) return false;
+      if (w.wave_id && usedIds.has(w.wave_id)) return false;
+      const waveText = String(w.source_snippet || w.headline || '');
+      const dupTopic = recentTopics.some(rt => calculateJaccardSimilarity(waveText, rt).unigram >= 0.40);
+      const dupStory = recentStories.some(st => {
+        const stText = `${st.title || ''} ${st.topic || ''}`;
+        const sim = calculateJaccardSimilarity(waveText, stText);
+        return sim.combined >= 0.36 || sim.unigram >= 0.40;
+      });
+      return !dupTopic && !dupStory;
+    });
+
+    let freshWaves = filterFreshWaves(waves);
+    if (freshWaves.length === 0) {
+      console.log('[EditorialBoard] Semua live waves sudah terpakai/kosong; memicu refresh live Threads scraping...');
+      const refreshed = await scanThreadsViralTrends(true);
+      freshWaves = filterFreshWaves(refreshed);
+    }
+
+    if (freshWaves.length === 0) {
+      throw new Error('NO_FRESH_LIVE_WAVES: Belum ada gelombang live Threads segar dari Zura (Fail-Closed: tolak topik statis).');
+    }
+
+    const activeExp = getActiveSecondExperiment();
+    freshWaves = rankWavesByExperiment(freshWaves, activeExp);
+    if (activeExp) {
+      console.log(`[EditorialBoard] 🧪 Active Strategy Experiment ${activeExp.experiment_id}: mode=${activeExp.wave_selection_mode || 'peak_velocity'}, prefer=${(activeExp.preferred_delivery_formats || []).join(',')}`);
+    }
+
+    const maxAttempts = Math.min(3, freshWaves.length);
+    for (let att = 1; att <= maxAttempts; att++) {
+      // Pilih dari top waves segar tanpa mengulang kandidat gagal di loop ini
+      const wavePool = freshWaves.slice(0, Math.min(3, freshWaves.length));
+      const pickedIdx = (att === 1 && wavePool.length > 1 && Math.random() < 0.7) ? 0 : Math.floor(Math.random() * wavePool.length);
+      const pickedWave = wavePool[pickedIdx];
+      freshWaves = freshWaves.filter(w => w !== pickedWave);
+
+      const obsFmt = pickedWave.delivery_dna?.observed_format || 'relatable_observation';
+      console.log(`[EditorialBoard] 🌊 Menunggangi Live Wave [${obsFmt} | ~${Number(pickedWave.estimated_views || 0).toLocaleString('id-ID')} est.views] percobaan ${att}/${maxAttempts}...`);
+
+      try {
+        const mixed = await generateMixedPost('wave_native', {
+          ...storyOpts,
+          viralWave: pickedWave,
+          avoidPlagiarism: att > 1
+        });
+
+        const dedupCheck = checkContentDeduplication(mixed, recentStories);
+        if (!dedupCheck.passed) {
+          console.warn(`[EditorialBoard] Draf wave_native percobaan ${att} ditolak dedup: ${dedupCheck.reason}`);
+          continue;
+        }
+
+        const zuraVerdict = await consultZuraForStory({
+          topic: mixed.topic || mixed.title,
+          formatType: 'wave_native',
+          productName: mixed.product_name || null,
+          productUrl: mixed.product_url || null,
+          slides: mixed.slides,
+          city: mixed.city || '',
+          waveSnippet: pickedWave.source_snippet || '',
+          observedFormat: obsFmt,
+          targetCharMax: pickedWave.delivery_dna?.target_char_max || 320
+        });
+
+        if (zuraVerdict && zuraVerdict.isApproved === false) {
+          console.warn(`[EditorialBoard] ⛔ Draf wave_native diveto Zura: ${zuraVerdict.notes}`);
+          continue;
+        }
+
+        if (pickedWave.wave_id && !storyOpts.dryRun) {
+          recordUsedWaveId(pickedWave.wave_id);
+        }
+
+        return {
+          ...mixed,
+          product_name: zuraVerdict?.productName || mixed.product_name || null,
+          product_url: zuraVerdict?.productUrl || mixed.product_url || null,
+          slides: (zuraVerdict && zuraVerdict.slides && zuraVerdict.slides.length > 0) ? zuraVerdict.slides : mixed.slides,
+          qcScore: 9.4,
+          qcNotes: `[LiveWave Native (${obsFmt}) + Zura] ${zuraVerdict?.notes || 'Lolos otorisasi Zura.'}`
+        };
+      } catch (genErr) {
+        console.warn(`[EditorialBoard] Gagal wave_native percobaan ${att}:`, genErr.message);
+      }
+    }
+
+    throw new Error('Semua percobaan wave_native ditolak dedup / Zura Gatekeeper.');
+  }
+
+  // Legacy explicit-topic path (only if explicitly invoked by a manual topic/format test)
   if (formatType && formatType !== 'story_affiliate') {
     const { generateMixedPost } = require('./contentMixer');
-    let bestMixed = null;
     const maxMixedAttempts = 3;
 
     for (let att = 1; att <= maxMixedAttempts; att++) {
       const mixed = await generateMixedPost(formatType, storyOpts);
       const dedupCheck = checkContentDeduplication(mixed, recentStories);
 
-      if (dedupCheck.passed) {
-        console.log(`[EditorialBoard] Postingan (${formatType}: "${mixed.title}") lolos uji orisinalitas & deduplikasi (Percobaan ${att}).`);
-        
-        // Wajib otorisasi dan QC Eksekutif Zura untuk SEMUA format konten tanpa kecuali
-        const zuraVerdict = await consultZuraForStory({
-          topic: mixed.topic || mixed.title,
-          formatType: mixed.format_type || formatType,
-          productName: mixed.product_name,
-          productUrl: mixed.product_url,
-          slides: mixed.slides,
-          city: mixed.city || ''
-        });
-
-        // HARD VETO ENFORCEMENT: Jika Zura menolak, tolak draf dan regenerasi!
-        if (zuraVerdict && zuraVerdict.isApproved === false) {
-          console.warn(`[EditorialBoard] ⛔ Postingan (${formatType}) diveto oleh Zura: ${zuraVerdict.notes}. Regenerasi draf baru...`);
-          bestMixed = mixed;
-          continue;
-        }
-
-        return {
-          ...mixed,
-          slides: (zuraVerdict && zuraVerdict.slides && zuraVerdict.slides.length > 0) ? zuraVerdict.slides : mixed.slides,
-          qcScore: 9.2,
-          qcNotes: `[ContentMixer + Zura] ${zuraVerdict?.notes || 'Lolos uji orisinalitas & otorisasi Zura.'}`
-        };
+      if (!dedupCheck.passed) {
+        console.warn(`[EditorialBoard] Format ${formatType} percobaan ${att}/${maxMixedAttempts} ditolak deduplikasi: ${dedupCheck.reason}`);
+        continue;
       }
 
-      console.warn(`[EditorialBoard] Format ${formatType} percobaan ${att} ditolak deduplikasi: ${dedupCheck.reason}`);
-      bestMixed = mixed;
+      const zuraVerdict = await consultZuraForStory({
+        topic: mixed.topic || mixed.title,
+        formatType: mixed.format_type || formatType,
+        productName: mixed.product_name || mixed.productName,
+        productUrl: mixed.product_url || mixed.productUrl,
+        slides: mixed.slides,
+        city: mixed.city || ''
+      });
+
+      if (zuraVerdict && zuraVerdict.isApproved === false) {
+        console.warn(`[EditorialBoard] ⛔ Postingan (${formatType}) diveto oleh Zura: ${zuraVerdict.notes}`);
+        continue;
+      }
+
+      return {
+        ...mixed,
+        product_name: zuraVerdict?.productName || mixed.product_name || mixed.productName || null,
+        product_url: zuraVerdict?.productUrl || mixed.product_url || mixed.productUrl || null,
+        slides: (zuraVerdict && zuraVerdict.slides && zuraVerdict.slides.length > 0) ? zuraVerdict.slides : mixed.slides,
+        qcScore: 9.2,
+        qcNotes: `[ContentMixer + Zura] ${zuraVerdict?.notes || 'Lolos uji orisinalitas & otorisasi Zura.'}`
+      };
     }
 
-    // Jika lewat max iterasi, tetap wajib lewat Zura sebelum return
-    const zuraVerdict = await consultZuraForStory({
-      topic: bestMixed?.topic || bestMixed?.title || '',
-      formatType: bestMixed?.format_type || formatType,
-      productName: bestMixed?.product_name,
-      productUrl: bestMixed?.product_url,
-      slides: bestMixed?.slides || [],
-      city: bestMixed?.city || ''
-    });
-
-    if (zuraVerdict && zuraVerdict.isApproved === false) {
-      console.warn(`[EditorialBoard] ⛔ Iterasi akhir format ${formatType} tetap diveto Zura (${zuraVerdict.notes}). Membatalkan antrean draf rusak.`);
-      throw new Error(`Draf format ${formatType} ditolak Zura karena cacat integritas: ${zuraVerdict.notes}`);
-    }
-
-    return {
-      ...bestMixed,
-      slides: (zuraVerdict && zuraVerdict.slides && zuraVerdict.slides.length > 0) ? zuraVerdict.slides : (bestMixed?.slides || []),
-      qcScore: 8.0,
-      qcNotes: `[ContentMixer + Zura] Diterima setelah ${maxMixedAttempts} iterasi (${zuraVerdict?.notes || 'QC Zura'}).`
-    };
+    throw new Error(`Semua ${maxMixedAttempts} percobaan format ${formatType} ditolak deduplikasi atau Zura Gatekeeper.`);
   }
 
   const maxAttempts = 3;
-  let lastDraft = null;
-  let lastQC = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     console.log(`[EditorialBoard] Memproduksi draf cerita (Percobaan ${attempt}/${maxAttempts})...`);
     const draft = await generateStory(storyOpts);
     draft.format_type = 'story_affiliate';
 
-    // 1. Cek Deduplikasi Konten Leksikal & Semantik
     const dedupCheck = checkContentDeduplication(draft, recentStories);
     if (!dedupCheck.passed) {
       console.warn(`[EditorialBoard] Draf percobaan ${attempt} ditolak filter deduplikasi: ${dedupCheck.reason}`);
-      lastDraft = draft;
       continue;
     }
 
-    // 2. Evaluasi dengan Dewan Redaksi QC
     const qc = await evaluateStoryWithQC(draft);
     console.log(`[EditorialBoard] Hasil QC (${qc.provider}): Skor ${qc.total_score} | Approved: ${qc.approved}`);
     console.log(`[EditorialBoard] Catatan: "${qc.curator_note}"`);
 
     if (qc.approved) {
-      // 3. Wajib otorisasi dan QC Eksekutif Zura (Logika, Cacat Cerita, Anti-AI kaku)
       const zuraVerdict = await consultZuraForStory({
         topic: draft.topic,
         formatType: draft.format_type || 'story',
-        productName: draft.productName,
-        productUrl: draft.productUrl,
+        productName: draft.product_name || draft.productName,
+        productUrl: draft.product_url || draft.productUrl,
         slides: draft.slides,
         city: draft.city || ''
       });
 
-      // HARD VETO ENFORCEMENT: Jika Zura menolak, jangan biarkan draf cacat tayang!
       if (zuraVerdict && zuraVerdict.isApproved === false) {
         console.warn(`[EditorialBoard] ⛔ Draf percobaan ${attempt} diveto oleh Zura: ${zuraVerdict.notes}. Mengulang generasi draf baru...`);
-        lastDraft = draft;
         continue;
       }
 
       return {
         ...draft,
+        product_name: zuraVerdict?.productName || draft.product_name || draft.productName || null,
+        product_url: zuraVerdict?.productUrl || draft.product_url || draft.productUrl || null,
         slides: (zuraVerdict && zuraVerdict.slides && zuraVerdict.slides.length > 0) ? zuraVerdict.slides : draft.slides,
         qcScore: qc.total_score,
         qcNotes: `[${qc.provider} + Zura] ${zuraVerdict.notes || qc.curator_note}`
       };
     }
-
-    lastDraft = draft;
-    lastQC = qc;
   }
 
-  // Bila attempt 3 masih belum tembus tapi sudah lolos deduplikasi, serahkan ke Zura untuk perombakan final
-  console.log('[EditorialBoard] Ambang batas disesuaikan, menyerahkan perombakan ke Zura Gatekeeper...');
-  const zuraVerdict = await consultZuraForStory({
-    topic: lastDraft?.topic || 'obrolan warganet',
-    formatType: lastDraft?.format_type || 'story',
-    productName: lastDraft?.productName,
-    productUrl: lastDraft?.productUrl,
-    slides: lastDraft?.slides || [],
-    city: lastDraft?.city || ''
-  });
-
-  if (zuraVerdict && zuraVerdict.isApproved === false) {
-    console.warn(`[EditorialBoard] ⛔ Draf akhir tetap diveto Zura (${zuraVerdict.notes}). Membatalkan antrean draf cacat.`);
-    throw new Error(`Draf cerita ditolak Zura karena cacat integritas: ${zuraVerdict.notes}`);
-  }
-
-  return {
-    ...lastDraft,
-    slides: (zuraVerdict && zuraVerdict.slides && zuraVerdict.slides.length > 0) ? zuraVerdict.slides : lastDraft.slides,
-    format_type: 'story_affiliate',
-    qcScore: lastQC?.total_score || 7.2,
-    qcNotes: `[Zura-Executive] ${zuraVerdict?.notes || lastQC?.curator_note || 'Disempurnakan oleh Zura.'}`
-  };
+  throw new Error(`Draf story_affiliate ditolak setelah ${maxAttempts} percobaan (deduplikasi/QC/Zura).`);
 }
 
 /**
@@ -715,10 +711,10 @@ async function replenishStockBuffer(targetBuffer = 18) {
     // 2. hot_take (Avg 630 views, Max 3.506 views) - 25% alokasi
     // 3. menfess_spill (Debat komunitas) - 25% alokasi
     const provenViralRotation = [
-      'financial_breakdown',
       'hot_take',
-      'financial_breakdown',
-      'menfess_spill'
+      'menfess_spill',
+      'single_life_update',
+      'receh_daily'
     ];
 
     const inMemoryBatch = [];
@@ -727,8 +723,8 @@ async function replenishStockBuffer(targetBuffer = 18) {
       try {
         const chosenFormat = provenViralRotation[(currentCount + i) % provenViralRotation.length];
 
-        // Seimbangkan 50% pilar viral terkunci & 50% pilar eksplorasi gelombang baru
-        const targetNicheType = (i % 2 === 0) ? 'locked' : 'explore';
+        // Terbuka mengikuti gelombang tren Threads Indonesia lintas niche
+        const targetNicheType = 'wave_open';
 
         const story = await produceCuratedStory({ 
           formatType: chosenFormat,
@@ -785,6 +781,10 @@ async function replenishStockBuffer(targetBuffer = 18) {
 async function auditAffiliateLinks() {
   const products = db.getAllProducts();
   const deactivated = [];
+  let failCounts = {};
+  try {
+    failCounts = JSON.parse(db.getSetting('AFFILIATE_AUDIT_FAILS', '{}'));
+  } catch (_) {}
 
   for (const prod of products) {
     try {
@@ -797,37 +797,51 @@ async function auditAffiliateLinks() {
         }
       });
       const finalUrl = res.url || '';
-      if (!res.ok || finalUrl.includes('error_page') || res.status === 404) {
-        db.db.prepare('UPDATE product_bank SET active = 0 WHERE id = ?').run(prod.id);
-        deactivated.push(prod.name);
-        console.warn(`[AffiliatePatrol] Produk "${prod.name}" dinonaktifkan karena link error: ${finalUrl}`);
+      // Abaikan HTTP 403 / 429 (tantangan anti-bot datacenter Shopee), hanya hitung 404/410/error_page nyata
+      const isConfirmedDead = res.status === 404 || res.status === 410 || finalUrl.includes('error_page');
+      if (isConfirmedDead) {
+        const prevCount = Number(failCounts[prod.id] || 0) + 1;
+        failCounts[prod.id] = prevCount;
+        if (prevCount >= 2) {
+          db.db.prepare('UPDATE product_bank SET active = 0 WHERE id = ?').run(prod.id);
+          deactivated.push(prod.name);
+          delete failCounts[prod.id];
+          console.warn(`[AffiliatePatrol] Produk "${prod.name}" dinonaktifkan setelah ${prevCount}x error 404/error_page: ${finalUrl}`);
 
-        // Bersihkan cerita antrean yang masih mengantongi link produk rusak ini
-        try {
-          const queuedWithProd = db.db.prepare(`
-            SELECT id, slides_json FROM stories 
-            WHERE status = 'queued' AND product_name = ?
-          `).all(prod.name);
+          try {
+            const queuedWithProd = db.db.prepare(`
+              SELECT id, slides_json FROM stories 
+              WHERE status = 'queued' AND product_name = ?
+            `).all(prod.name);
 
-          for (const qs of queuedWithProd) {
-            const rawSlides = JSON.parse(qs.slides_json);
-            // Buang slide yang berisi tautan affiliate rusak
-            const cleanSlides = rawSlides.filter(s => !s.includes(prod.affiliate_url) && !s.includes('belinya di mana'));
-            db.db.prepare(`
-              UPDATE stories 
-              SET slides_json = ?, product_name = NULL, product_url = NULL 
-              WHERE id = ?
-            `).run(JSON.stringify(cleanSlides), qs.id);
-            console.log(`[AffiliatePatrol] Menghapus tautan rusak dari cerita antrean #${qs.id}`);
+            for (const qs of queuedWithProd) {
+              const rawSlides = JSON.parse(qs.slides_json);
+              const cleanSlides = rawSlides.filter(s => !s.includes(prod.affiliate_url) && !s.includes('belinya di mana'));
+              if (cleanSlides.length > 0) {
+                db.db.prepare(`
+                  UPDATE stories 
+                  SET slides_json = ?, product_name = NULL, product_url = NULL 
+                  WHERE id = ?
+                `).run(JSON.stringify(cleanSlides), qs.id);
+              } else {
+                db.db.prepare(`UPDATE stories SET product_name = NULL, product_url = NULL WHERE id = ?`).run(qs.id);
+              }
+            }
+          } catch (cleanErr) {
+            console.warn('[AffiliatePatrol] Gagal membersihkan antrean:', cleanErr.message);
           }
-        } catch (cleanErr) {
-          console.warn('[AffiliatePatrol] Gagal membersihkan antrean:', cleanErr.message);
         }
+      } else if (res.ok || res.status === 403 || res.status === 429) {
+        delete failCounts[prod.id];
       }
     } catch (e) {
-      // Abaikan jika hanya timeout sementara agar tidak salah menonaktifkan
+      // Abaikan timeout sementara agar tidak salah menonaktifkan
     }
   }
+
+  try {
+    db.setSetting('AFFILIATE_AUDIT_FAILS', JSON.stringify(failCounts));
+  } catch (_) {}
 
   return deactivated;
 }

@@ -15,29 +15,43 @@ const path = require('path');
 let supabaseFleet = null;
 try {
   supabaseFleet = require('./supabaseFleet');
-  supabaseFleet.startHeartbeat(60000);
 } catch (e) {
   // Graceful fallback if pg or supabaseFleet is missing
 }
 
+function startFleetHeartbeat(intervalMs = 60000) {
+  if (supabaseFleet && typeof supabaseFleet.startHeartbeat === 'function') {
+    supabaseFleet.startHeartbeat(intervalMs);
+  }
+}
+
+async function stopFleetHeartbeat() {
+  if (supabaseFleet && typeof supabaseFleet.stopHeartbeat === 'function') {
+    await supabaseFleet.stopHeartbeat();
+  }
+}
 
 // Kandidat path Python virtualenv Zura
 const CANDIDATE_PYTHONS = [
+  process.env.ZURA_PYTHON_BIN,
   '/home/ubuntu/zura-core/.venv/bin/python3',
   path.join(__dirname, '../../../Personal AI/.venv/bin/python3'),
+  path.join(__dirname, '../../../Personal AI/venv/bin/python3'),
   path.join(process.env.HOME || '', 'Documents/Web Develop/Personal AI/.venv/bin/python3'),
   '/home/ubuntu/zura-core/venv/bin/python3',
   path.join(process.env.HOME || '', 'Documents/Web Develop/Personal AI/venv/bin/python3'),
   '/usr/local/bin/python3',
   '/usr/bin/python3',
   'python3'
-];
+].filter(Boolean);
 
 // Kandidat script zura_advisory.py
 const CANDIDATE_SCRIPTS = [
+  process.env.ZURA_ADVISORY_SCRIPT,
   '/home/ubuntu/zura-core/scripts/zura_advisory.py',
+  path.join(__dirname, '../../../Personal AI/scripts/zura_advisory.py'),
   path.join(process.env.HOME || '', 'Documents/Web Develop/Personal AI/scripts/zura_advisory.py')
-];
+].filter(Boolean);
 
 function resolveZuraEnv() {
   let pythonBin = 'python3';
@@ -63,7 +77,7 @@ function isSystemPaused() {
   const candidatePaths = [
     process.env.ZURA_ADAPTIVE_CONFIG_PATH,
     '/home/ubuntu/zura-core/data/zura_adaptive_config.json',
-    path.join(__dirname, '../../Personal AI/data/zura_adaptive_config.json'),
+    path.join(__dirname, '../../../Personal AI/data/zura_adaptive_config.json'),
     path.join(__dirname, '../data/zura_adaptive_config.json')
   ].filter(Boolean);
 
@@ -103,11 +117,20 @@ function invokeZuraCLI(mode, payload) {
         return resolve(null);
       }
 
+      const rawOut = String(stdout || '').trim();
       try {
-        const parsed = JSON.parse(stdout.trim());
-        resolve(parsed);
-      } catch (e) {
-        console.warn(`[ZuraGatekeeper] Gagal parse output JSON Zura: ${stdout.substring(0, 100)}...`);
+        resolve(JSON.parse(rawOut));
+      } catch (_) {
+        // Toleran jika ada warning log sebelum baris JSON terakhir
+        const lines = rawOut.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        for (let i = lines.length - 1; i >= 0; i--) {
+          if (lines[i].startsWith('{') && lines[i].endsWith('}')) {
+            try {
+              return resolve(JSON.parse(lines[i]));
+            } catch (_) {}
+          }
+        }
+        console.warn(`[ZuraGatekeeper] Gagal parse output JSON Zura: ${rawOut.substring(0, 120)}...`);
         resolve(null);
       }
     });
@@ -128,7 +151,10 @@ async function consultZuraForStory(storyData) {
     product_name: storyData.productName || '',
     product_url: storyData.productUrl || '',
     slides: storyData.slides || [],
-    city: storyData.city || ''
+    city: storyData.city || '',
+    wave_snippet: storyData.waveSnippet || '',
+    observed_format: storyData.observedFormat || '',
+    target_char_max: storyData.targetCharMax || 320
   };
 
   // 1. PRIMARY PATH: Local Zura Advisory Engine (Zero-Latency, 100% Offline-capable)
@@ -167,6 +193,8 @@ async function consultZuraForStory(storyData) {
   }
 
   const hasRevisedSlides = Array.isArray(verdict.revised_slides) && verdict.revised_slides.length >= 1;
+  const healedProductName = verdict.healed_affiliate?.product_name || verdict.product_name || storyData.productName || null;
+  const healedProductUrl = verdict.healed_affiliate?.product_url || verdict.product_url || storyData.productUrl || null;
 
   // Jika Zura merekomendasikan revisi atau menolak karena cacat logika, gunakan revised_slides Zura jika ada!
   if (verdict.recommended_action === 'USE_REVISED' && hasRevisedSlides) {
@@ -174,6 +202,8 @@ async function consultZuraForStory(storyData) {
     return {
       isApproved: true,
       slides: verdict.revised_slides,
+      productName: healedProductName,
+      productUrl: healedProductUrl,
       notes: verdict.critique || 'Dirombak oleh Zura',
       logicFlaws: verdict.logic_flaws || []
     };
@@ -186,6 +216,8 @@ async function consultZuraForStory(storyData) {
       return {
         isApproved: true,
         slides: verdict.revised_slides,
+        productName: healedProductName,
+        productUrl: healedProductUrl,
         notes: verdict.critique || 'Draf awal ditolak, diganti revisi Zura',
         logicFlaws: verdict.logic_flaws || []
       };
@@ -202,6 +234,8 @@ async function consultZuraForStory(storyData) {
   return {
     isApproved: true,
     slides: storyData.slides,
+    productName: healedProductName,
+    productUrl: healedProductUrl,
     notes: verdict.critique || 'Disetujui Zura',
     logicFlaws: verdict.logic_flaws || []
   };
@@ -246,6 +280,7 @@ async function consultZuraForBump(bumpData) {
     root_part: bumpData.rootPart || '',
     last_part: bumpData.lastPart || '',
     views: Number(bumpData.views || 0),
+    replies: Number(bumpData.replies || 0),
     product_name: bumpData.productName || '',
     product_url: bumpData.productUrl || ''
   };
@@ -296,6 +331,8 @@ module.exports = {
   consultZuraForBump,
   reportStoryOutcome,
   resolveZuraEnv,
-  isSystemPaused
+  isSystemPaused,
+  startFleetHeartbeat,
+  stopFleetHeartbeat
 };
 

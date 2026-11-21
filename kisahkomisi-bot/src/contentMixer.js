@@ -11,10 +11,11 @@ const { scanThreadsViralTrends } = require('./socialRadar');
  */
 function loadZuraAdaptiveConfig() {
   const candidates = [
+    process.env.ZURA_ADAPTIVE_CONFIG_PATH,
     '/home/ubuntu/zura-core/data/zura_adaptive_config.json',
     path.join(__dirname, '../../../Personal AI/data/zura_adaptive_config.json'),
     path.join(__dirname, '../data/zura_adaptive_config.json')
-  ];
+  ].filter(Boolean);
   for (const p of candidates) {
     try {
       if (fs.existsSync(p)) {
@@ -97,6 +98,7 @@ const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 
 // Kategori format konten
 const FORMAT_TYPES = {
+  WAVE_NATIVE: 'wave_native',
   STORY_AFFILIATE: 'story_affiliate',
   HOT_TAKE: 'hot_take',
   MENFESS_SPILL: 'menfess_spill',
@@ -209,68 +211,134 @@ const HOT_TAKE_THEMES = [
   'Nasihat orang tua zaman dulu soal beli rumah di umur 25 udah kadaluarsa di tengah inflasi properti hari ini'
 ];
 
+const mixerProviderCooldowns = new Map();
+function isMixerProviderOnCooldown(name) {
+  const until = mixerProviderCooldowns.get(name);
+  if (!until) return false;
+  if (Date.now() < until) return true;
+  mixerProviderCooldowns.delete(name);
+  return false;
+}
+function tripMixerProviderCooldown(name, status) {
+  const mins = (status === 401 || status === 402 || status === 403 || status === 404) ? 720 : (status === 429 ? 15 : 3);
+  mixerProviderCooldowns.set(name, Date.now() + mins * 60 * 1000);
+}
+
+function collectNumberedKeys(prefix, multiEnv, moduleFallback = '') {
+  const candidates = [process.env[prefix] || moduleFallback];
+  for (let i = 2; i <= 10; i++) {
+    candidates.push(process.env[`${prefix}_${i}`]);
+  }
+  candidates.push(...String(process.env[multiEnv] || '').split(','));
+  const seen = new Set();
+  const keys = [];
+  for (const raw of candidates) {
+    const k = String(raw || '').trim();
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  }
+  return keys;
+}
+
+function getGeminiApiKeys() {
+  return collectNumberedKeys('GEMINI_API_KEY', 'GEMINI_API_KEYS', GEMINI_API_KEY);
+}
+
+function getGroqApiKeys() {
+  return collectNumberedKeys('GROQ_API_KEY', 'GROQ_API_KEYS', GROQ_API_KEY);
+}
+
 /**
- * Panggil AI dengan hierarki multi-provider: Gemini -> Groq 120B -> OpenRouter
+ * Panggil AI dengan hierarki multi-provider: Gemini (rotasi multi-key) -> Groq -> OpenRouter
  */
 async function callAiWithFallback(prompt, temperature = 0.7) {
-  // 1. Coba Gemini 2.5 Flash
-  if (GEMINI_API_KEY) {
+  const geminiKeys = getGeminiApiKeys();
+  const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  for (let idx = 0; idx < geminiKeys.length; idx++) {
+    const keyBucket = `gemini:${idx}`;
+    if (isMixerProviderOnCooldown(keyBucket)) continue;
     try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite'}:generateContent?key=${GEMINI_API_KEY}`, {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': geminiKeys[idx]
+        },
         signal: AbortSignal.timeout(12000),
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: {
-            maxOutputTokens: 800,
+            maxOutputTokens: 900,
             temperature,
           }
         })
       });
       if (res.ok) {
         const data = await res.json();
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text && text.trim().length > 0) return text.trim();
+        const parts = data.candidates?.[0]?.content?.parts || [];
+        const text = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim();
+        if (text.length > 0) return text;
+        tripMixerProviderCooldown(keyBucket, 500);
+      } else {
+        const errSnippet = await res.text().catch(() => '');
+        console.warn(`[ContentMixer] Gemini key#${idx + 1} HTTP ${res.status}: ${errSnippet.slice(0, 120)}`);
+        tripMixerProviderCooldown(keyBucket, res.status);
       }
     } catch (e) {
-      // lanjut fallback
+      console.warn(`[ContentMixer] Gemini key#${idx + 1} error:`, e.message);
+      tripMixerProviderCooldown(keyBucket, 500);
     }
   }
 
-  // 2. Coba Groq LPU (openai/gpt-oss-120b)
-  if (GROQ_API_KEY) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${GROQ_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          model: 'openai/gpt-oss-120b',
+  const groqKeys = getGroqApiKeys();
+  const groqModels = [process.env.GROQ_MODEL || 'openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'];
+  for (let idx = 0; idx < groqKeys.length; idx++) {
+    const keyBucket = `groq:${idx}`;
+    if (isMixerProviderOnCooldown(keyBucket)) continue;
+    for (const gModel of groqModels) {
+      try {
+        const bodyObj = {
+          model: gModel,
           messages: [{ role: 'user', content: prompt }],
           temperature
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.choices?.[0]?.message?.content;
-        if (text && text.trim().length > 0) return text.trim();
+        };
+        if (gModel.includes('qwen')) bodyObj.reasoning_effort = 'none';
+        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${groqKeys[idx]}`,
+            'Content-Type': 'application/json'
+          },
+          signal: AbortSignal.timeout(12000),
+          body: JSON.stringify(bodyObj)
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const text = (data.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+          if (text.length > 0) return text;
+        } else {
+          const errSnippet = await res.text().catch(() => '');
+          console.warn(`[ContentMixer] Groq key#${idx + 1} (${gModel}) HTTP ${res.status}: ${errSnippet.slice(0, 120)}`);
+          if (res.status === 429 || res.status === 401 || res.status === 402 || res.status === 403) {
+            tripMixerProviderCooldown(keyBucket, res.status);
+            break;
+          }
+        }
+      } catch (e) {
+        console.warn(`[ContentMixer] Groq key#${idx + 1} (${gModel}) error:`, e.message);
       }
-    } catch (e) {
-      // lanjut fallback
     }
   }
 
-  // 3. Fallback OpenRouter
-  if (OPENROUTER_API_KEY) {
+  const orKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
+  if (orKey && !isMixerProviderOnCooldown('openrouter')) {
     try {
       const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
+          'Authorization': `Bearer ${orKey}`,
           'Content-Type': 'application/json'
         },
         signal: AbortSignal.timeout(12000),
@@ -282,10 +350,17 @@ async function callAiWithFallback(prompt, temperature = 0.7) {
       });
       if (res.ok) {
         const data = await res.json();
-        const text = data.choices?.[0]?.message?.content;
-        if (text && text.trim().length > 0) return text.trim();
+        const text = (data.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+        if (text.length > 0) return text;
+      } else {
+        const errSnippet = await res.text().catch(() => '');
+        console.warn(`[ContentMixer] OpenRouter HTTP ${res.status}: ${errSnippet.slice(0, 120)}`);
+        tripMixerProviderCooldown('openrouter', res.status);
       }
-    } catch (e) {}
+    } catch (e) {
+      console.warn('[ContentMixer] OpenRouter error:', e.message);
+      tripMixerProviderCooldown('openrouter', 500);
+    }
   }
 
   return null;
@@ -302,7 +377,7 @@ async function generateHotTake(options = {}) {
   let cognitiveContext = '';
   try {
     const { buildCognitiveTuningContext } = require('./growthEngine');
-    if (buildCognitiveTuningContext) cognitiveContext = buildCognitiveTuningContext();
+    if (buildCognitiveTuningContext) cognitiveContext = buildCognitiveTuningContext('hot_take');
   } catch (e) {}
 
   const waveContext = viralWave ? `
@@ -319,7 +394,7 @@ ${getHumanStyleExemplarsBlock()}
 ${cognitiveContext}
 ${waveContext}
 Gaya ngetik: Ketikan manusia asli warga Threads Indonesia. Huruf kecil semua (lowercase), kalimat pendek mengalir (1-2 kalimat, 80-170 karakter).
-Bebas berekspresi, ceplas-ceplos, berani, sarkas, nyelekit, boleh ngedumel pedes atau misuh layaknya warga Threads yang lagi muak sama situasi/kebijakan/orang ngaco. Gak usah jaim atau sok sopan!
+Bebas berekspresi, ceplas-ceplos, berani, sarkas, nyelekit, boleh ngedumel pedes atau misuh layaknya warga Threads yang lagi gregetan. Gak usah jaim atau sok sopan!
 
 TOPIK / ISU:
 "${theme}"
@@ -332,8 +407,8 @@ ATURAN BIAR GAK KELIHATAN BOT AI:
 `;
 
   let text = await callAiWithFallback(prompt, 0.8);
-  if (!text || text.length < 40) {
-    text = `orang yang hobi bales chat kerjaan pas weekend itu bukan loyal, tapi gak punya kehidupan pribadi di luar kantor. in this economy kewarasan emang ada harganya.`;
+  if (!text || text.length < 30) {
+    throw new Error('ContentMixer: semua AI provider gagal menghasilkan hot_take.');
   }
 
   // Bersihkan kutip, markdown asterisks, hashtag, paksa lowercase natural
@@ -366,7 +441,7 @@ async function generateMenfessSpill(options = {}) {
   let cognitiveContext = '';
   try {
     const { buildCognitiveTuningContext } = require('./growthEngine');
-    if (buildCognitiveTuningContext) cognitiveContext = buildCognitiveTuningContext();
+    if (buildCognitiveTuningContext) cognitiveContext = buildCognitiveTuningContext('menfess_spill');
   } catch (e) {}
 
   const waveContext = viralWave ? `
@@ -395,8 +470,8 @@ ATURAN BIAR GAK KELIHATAN BOT AI:
 `;
 
   let text = await callAiWithFallback(prompt, 0.8);
-  if (!text || text.length < 40) {
-    text = `spill kelakuan paling gak masuk akal dari mantan temen sekamar kosan lu yang bikin lu langsung mikir 'gue harus pindah minggu ini juga'. pengen tau se-absurd apa.`;
+  if (!text || text.length < 30) {
+    throw new Error('ContentMixer: semua AI provider gagal menghasilkan menfess_spill.');
   }
 
   // Bersihkan kutip, markdown asterisks, hashtag, paksa lowercase natural
@@ -422,30 +497,47 @@ ATURAN BIAR GAK KELIHATAN BOT AI:
  * Generate 1 Hal Receh Sehari-hari (Absurditas & Kerecehan Kehidupan Urban)
  */
 async function generateRecehDaily(options = {}) {
-  const theme = options.theme || RECEH_DAILY_THEMES[Math.floor(Math.random() * RECEH_DAILY_THEMES.length)];
-  const topicTag = options.topicTag || getAutoTopicTag(theme);
+  const viralWave = options.viralWave;
+  const theme = viralWave?.suggested_hook || viralWave?.topic || options.theme || options.topic || RECEH_DAILY_THEMES[Math.floor(Math.random() * RECEH_DAILY_THEMES.length)];
+  const topicTag = options.topicTag || viralWave?.topic_tag || getAutoTopicTag(theme);
+
+  let cognitiveContext = '';
+  try {
+    const { buildCognitiveTuningContext } = require('./growthEngine');
+    if (buildCognitiveTuningContext) cognitiveContext = buildCognitiveTuningContext('receh_daily');
+  } catch (e) {}
+
+  const waveContext = viralWave ? `
+ISU / TREN YANG LAGI RAME DI THREADS:
+Headline: "${viralWave.headline || viralWave.title}"
+Konteks: "${viralWave.topic}"
+Samber sisi absurd/receh dari fenomena ini ala warga Threads sehari-hari.
+` : '';
 
   const prompt = `
-Kamu adalah Kiki Rachmat (@kikipunyacerita), anak muda korporat Jakarta Selatan (usia 25-27 thn). Panggilan: "Ki". Bio: "Dialy Life Update | In this economy mau nulis cerita orang-orang aja lah | dm aja yak yg mau share cerita anonimnya".
-Tuliskan SATU (1) POSTINGAN HAL RECEH SEHARI-HARI (panjang 120-220 karakter) tentang absurditas/kesialan kecil sehari-hari di kota besar.
+${getZuraPersonaDirective()}
+${getHumanStyleExemplarsBlock()}
+${cognitiveContext}
+${waveContext}
+Tuliskan SATU (1) POSTINGAN HAL RECEH SEHARI-HARI (panjang 100-210 karakter) tentang absurditas/kesialan kecil sehari-hari yang relate banget di Indonesia.
 
 TOPIK RECEH:
 "${theme}"
 
 ATURAN KETAT:
-1. DILARANG sapaan basi (Guys, Halo, Selamat Pagi).
+1. DILARANG sapaan basi (Guys, Halo, Selamat Pagi) dan DILARANG menyebut diri sendiri "Ki" atau "Kiki".
 2. DILARANG HASHTAG (#) apapun.
-3. DILARANG label fiksi atau AI apapun. Tulis murni curhatan manusiawi.
-4. Gaya ngetik warganet Threads: Huruf kecil santai, nada pasrah/self-deprecating (wkwk, capek bgt, parah sih, asli).
-5. Output HANYA teks postingan langsung tanpa tanda kutip.
+3. DILARANG label fiksi atau AI apapun. Tulis murni celetukan manusiawi.
+4. Gaya ngetik warganet Threads: Huruf kecil semua (lowercase), santai, nada pasrah/self-deprecating (wkwk, capek bgt, parah sih, asli).
+5. Output HANYA teks postingan langsung tanpa tanda kutip, huruf kecil semua.
 `;
 
   let text = await callAiWithFallback(prompt, 0.8);
-  if (!text || text.length < 40) {
-    text = `drama beli permen 1500 di minimarket tapi ditarik tukang parkir 2000 tanpa karcis adalah salah satu alasan kenapa gue ngerasa in this economy bertahan hidup itu butuh mental baja wkwk.`;
+  if (!text || text.length < 30) {
+    throw new Error('ContentMixer: semua AI provider gagal menghasilkan receh_daily.');
   }
 
-  text = text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim();
+  text = text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
   if (text.length > 480) text = text.substring(0, 475) + '...';
 
   return {
@@ -465,29 +557,46 @@ ATURAN KETAT:
  * Generate 1 Hobi Random & Adulting Dilemmas
  */
 async function generateRandomHobbies(options = {}) {
-  const theme = options.theme || RANDOM_HOBBIES_THEMES[Math.floor(Math.random() * RANDOM_HOBBIES_THEMES.length)];
-  const topicTag = options.topicTag || getAutoTopicTag(theme);
+  const viralWave = options.viralWave;
+  const theme = viralWave?.suggested_hook || viralWave?.topic || options.theme || options.topic || RANDOM_HOBBIES_THEMES[Math.floor(Math.random() * RANDOM_HOBBIES_THEMES.length)];
+  const topicTag = options.topicTag || viralWave?.topic_tag || getAutoTopicTag(theme);
+
+  let cognitiveContext = '';
+  try {
+    const { buildCognitiveTuningContext } = require('./growthEngine');
+    if (buildCognitiveTuningContext) cognitiveContext = buildCognitiveTuningContext('random_hobbies');
+  } catch (e) {}
+
+  const waveContext = viralWave ? `
+ISU / TREN HOBI / LIFESTYLE YANG LAGI RAME DI THREADS:
+Headline: "${viralWave.headline || viralWave.title}"
+Konteks: "${viralWave.topic}"
+Bahas tren/hobi ini pakai gaya observasi santai warga Threads.
+` : '';
 
   const prompt = `
-Kamu adalah Kiki Rachmat (@kikipunyacerita), anak muda korporat Jakarta Selatan (usia 25-27 thn). Panggilan: "Ki". Bio: "Dialy Life Update | In this economy mau nulis cerita orang-orang aja lah | dm aja yak yg mau share cerita anonimnya".
-Tuliskan SATU (1) POSTINGAN HOBI RANDOM / PELARIAN STRES ADULTING (panjang 120-220 karakter).
+${getZuraPersonaDirective()}
+${getHumanStyleExemplarsBlock()}
+${cognitiveContext}
+${waveContext}
+Tuliskan SATU (1) POSTINGAN HOBI RANDOM / LIFESTYLE / ADULTING DILEMMAS (panjang 100-210 karakter).
 
 TOPIK HOBI:
 "${theme}"
 
 ATURAN KETAT:
-1. DILARANG sapaan basi dan HASHTAG (#).
-2. Menertawakan fenomena impulsif diri sendiri / circle sebaya (FOMO olahraga mahal, beli mainan inner child, ngerakit sesuatu pas lagi stres kerjaan).
-3. Gaya santai anak Jaksel (boncos, burnout, inner child, wkwk, healing). Huruf kecil santai.
+1. DILARANG sapaan basi, HASHTAG (#), dan DILARANG menyebut nama "Ki" atau "Kiki".
+2. Menertawakan fenomena impulsif / FOMO hobi atau keseharian (FOMO olahraga, beli printilan, hobi dadakan, ngulik sesuatu pas lagi penat).
+3. Gaya santai warganet Threads Indonesia (huruf kecil semua / lowercase, mengalir, natural, anti-kaku).
 4. Output HANYA teks postingan langsung tanpa tanda kutip.
 `;
 
   let text = await callAiWithFallback(prompt, 0.8);
-  if (!text || text.length < 40) {
-    text = `umur 26 tahun tiba-tiba beli lego demi nyembuhin inner child, pas liat total checkout di kasir malah inner child gue yang minta maaf ke rekening tabungan wkwk.`;
+  if (!text || text.length < 30) {
+    throw new Error('ContentMixer: semua AI provider gagal menghasilkan random_hobbies.');
   }
 
-  text = text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim();
+  text = text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
   if (text.length > 480) text = text.substring(0, 475) + '...';
 
   return {
@@ -507,33 +616,42 @@ ATURAN KETAT:
  * Generate 1 Cerita Berseri (Obrolan Sana-Sini Multi-Slide)
  */
 async function generateSerializedStory(options = {}) {
-  const theme = options.theme || SERIALIZED_STORY_THEMES[Math.floor(Math.random() * SERIALIZED_STORY_THEMES.length)];
-  const topicTag = options.topicTag || getAutoTopicTag(theme);
+  const viralWave = options.viralWave;
+  const theme = viralWave?.suggested_hook || viralWave?.topic || options.theme || options.topic || SERIALIZED_STORY_THEMES[Math.floor(Math.random() * SERIALIZED_STORY_THEMES.length)];
+  const topicTag = options.topicTag || viralWave?.topic_tag || getAutoTopicTag(theme);
+
+  const waveContext = viralWave ? `
+ISU / CERITA YANG LAGI RAME DI THREADS:
+Headline: "${viralWave.headline || viralWave.title}"
+Konteks: "${viralWave.topic}"
+` : '';
 
   const prompt = `
-Kamu adalah Kiki Rachmat (@kikipunyacerita), kurator Threads. Panggilan: "Ki". Bio: "Dialy Life Update | In this economy mau nulis cerita orang-orang aja lah | dm aja yak yg mau share cerita anonimnya".
-Tuliskan SATU (1) UTAS CERITA BERSERI PENDEK TEPAT 2 SLIDE berdasarkan obrolan nyata warganet / teman kantor.
+${getZuraPersonaDirective()}
+${getHumanStyleExemplarsBlock()}
+${waveContext}
+Tuliskan SATU (1) UTAS CERITA PENDEK TEPAT 2 SLIDE berdasarkan obrolan nyata warganet / fenomena sosial Indonesia.
 
 TOPIK CERITA:
 "${theme}"
 
 STRUKTUR 2 SLIDE:
 - SLIDE 1 (Hook Awal Menggantung):
-  * WAJIB gunakan framing alami obrolan: "denger dari obrolan sana-sini...", "cerita dari tongkrongan kemarin...", atau "lagi di pantry denger obrolan...".
-  * DILARANG KERAS menggunakan frasa "masuk DM", "kiriman DM", atau "spill di DM"!
+  * WAJIB gunakan framing alami obrolan: "denger dari obrolan sana-sini...", "cerita dari tongkrongan kemarin...", atau "tadi pas ngopi denger obrolan...".
+  * DILARANG KERAS menggunakan frasa "masuk DM", "kiriman DM", "spill di DM", atau menyebut "Ki"/"Kiki"!
   * DILARANG penomoran "Part 1" atau "[Cerita Fiksi]".
-  * Panjang: 120-180 karakter. Huruf kecil santai.
+  * Panjang: 120-180 karakter. Huruf kecil semua (lowercase).
 - SLIDE 2 (Eskalasi & Penutup Tuntas):
   * Kelanjutan fakta yang bikin geleng-geleng kepala + celetukan penutup atau pancingan diskusi warganet.
   * DILARANG KERAS MENGGANTUNGKAN KALIMAT DENGAN TITIK-TITIK ("...") DI AKHIR! Kalimat penutup WAJIB tuntas dengan tanda titik atau tanda tanya.
-  * Panjang: 140-220 karakter. Huruf kecil santai.
+  * Panjang: 140-220 karakter. Huruf kecil semua (lowercase).
 
 Keluarkan HANYA JSON:
 {
   "title": "Judul Cerita Berseri (Maksimal 6 kata)",
   "slides": [
-    "Slide 1 hook menggantung obrolan sana-sini...",
-    "Slide 2 kelanjutan fakta dan celetukan menggantung..."
+    "slide 1 hook obrolan alami...",
+    "slide 2 kelanjutan fakta dan penutup tuntas."
   ]
 }
 `;
@@ -545,16 +663,17 @@ Keluarkan HANYA JSON:
       const cleanJson = rawResponse.replace(/```json/gi, '').replace(/```/gi, '').trim();
       const parsed = JSON.parse(cleanJson);
       if (parsed && Array.isArray(parsed.slides) && parsed.slides.length >= 2) {
-        slides = parsed.slides.slice(0, 2).map(s => String(s).replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim());
+        slides = parsed.slides.slice(0, 2).map(s => {
+          let cleaned = String(s).replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
+          if (cleaned.length > 480) cleaned = cleaned.substring(0, 475) + '...';
+          return cleaned;
+        }).filter(s => s.length >= 20);
       }
     } catch (e) {}
   }
 
   if (!slides || slides.length < 2) {
-    slides = [
-      `denger dari obrolan sana-sini, temen satu kosan gue ada yang paketnya numpuk depan pintu selama 4 hari tapi lampunya selalu nyala dan gak pernah keluar kamar sama sekali.`,
-      `pas ditegur bapak kos tadi pagi, taunya doi lagi sprint marathon kerjaan remote 3 klien luar negeri demi kejar setoran nikah. antara salut sama kasihan liat matanya udah kayak panda wkwk.`
-    ];
+    throw new Error('ContentMixer: gagal menghasilkan 2 slide valid untuk serialized_story.');
   }
 
   return {
@@ -632,11 +751,10 @@ function buildFinancialBreakdownText({ incomeJt, location, items, punchline, hea
 
   const safePunchline = sanitizePunchline(punchline);
 
-  // Header WAJIB pola langsung persis 2 post pemenang (#60: 73rb views, #57: 44rb views): "Gaji 6 juta di Jakarta:"
-  // Data empiris: post format sama tapi header "kurator/obrolan sana-sini" hanya dapat ~194 views.
+  const cleanHeader = String(headerStyle || '').replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim();
   const shortLocation = String(location || 'Jakarta').replace(/\s*\(.*?\)\s*/g, '').trim() || 'Jakarta';
   const incomeLabel = incomeJt % 1 === 0 ? `${incomeJt} juta` : `${String(incomeJt).replace('.', ',')} juta`;
-  const header = `Gaji ${incomeLabel} di ${shortLocation}:`;
+  const header = cleanHeader.length >= 8 ? cleanHeader : `Gaji ${incomeLabel} di ${shortLocation}:`;
 
   const lines = [
     header,
@@ -769,7 +887,7 @@ function getRandomVerifiedFinancialBudget(excludedIncomes = new Set()) {
  * Terintegrasi matriks rotasi dinamis & deduplikasi agar nominal & lokasi tidak pernah kembar.
  */
 async function generateFinancialBreakdown(options = {}) {
-  const topicTag = 'finansial';
+  const topicTag = options.topicTag || 'finansial';
 
   // 1. Ekstraksi riwayat nominal gaji dan lokasi terakhir dari database (Cegah Duplikasi)
   const recentFinancials = db.getRecentFinancialDetails ? db.getRecentFinancialDetails(14) : [];
@@ -777,14 +895,13 @@ async function generateFinancialBreakdown(options = {}) {
   const recentLocations = recentFinancials.slice(0, 3).map(f => (f.location || '').toLowerCase());
 
   // 2. Tentukan nominal gaji yang belum pernah dipakai dalam rolling 14 hari
-  const ALL_INCOMES = [4.8, 5.2, 5.5, 6.0, 6.5, 7.0, 7.5, 8.5, 9.8, 12.0];
+  const ALL_INCOMES = [4.5, 4.8, 5.2, 5.5, 5.8, 6.0, 6.5, 6.8, 7.0, 7.2, 7.5, 8.0, 8.5, 9.2, 9.8, 10.5, 11.5, 12.0];
   let availableIncomes = ALL_INCOMES.filter(inc => !usedIncomes.has(inc));
   if (availableIncomes.length === 0) availableIncomes = ALL_INCOMES;
   const targetIncome = availableIncomes[Math.floor(Math.random() * availableIncomes.length)];
 
   // 3. Tentukan lokasi kota/area kerja yang fresh
   const ALL_LOCATIONS = [
-    'Jakarta',
     'Jakarta',
     'Jakarta Selatan',
     'Tangerang',
@@ -793,7 +910,10 @@ async function generateFinancialBreakdown(options = {}) {
     'Bogor',
     'Bandung',
     'Surabaya',
-    'Kuningan'
+    'Semarang',
+    'Yogyakarta',
+    'Malang',
+    'Denpasar'
   ];
   let availableLocations = ALL_LOCATIONS.filter(loc => !recentLocations.some(rl => rl.includes(loc.split(' ')[0].toLowerCase())));
   if (availableLocations.length === 0) availableLocations = ALL_LOCATIONS;
@@ -820,7 +940,7 @@ async function generateFinancialBreakdown(options = {}) {
   let cognitiveContext = '';
   try {
     const { buildCognitiveTuningContext } = require('./growthEngine');
-    if (buildCognitiveTuningContext) cognitiveContext = buildCognitiveTuningContext();
+    if (buildCognitiveTuningContext) cognitiveContext = buildCognitiveTuningContext('financial_breakdown');
   } catch (e) {}
 
   const waveContext = safeViralWave ? `
@@ -888,12 +1008,7 @@ ATURAN KETAT ANTI-DUPLIKASI & LOGIKA REALITAS KOTA (ANTI-BEGO):
           amountJt: Number(Number(it.amountJt).toFixed(2))
         })).filter(it => it.amountJt > 0).slice(0, 6);
 
-        const totalExpense = validItems.reduce((acc, it) => acc + it.amountJt, 0);
-
-        if (totalExpense >= validIncome) {
-          validIncome = Number((totalExpense + 0.6).toFixed(1));
-        }
-
+        // Pertahankan nominal rotasi targetIncome; jika totalExpense >= validIncome, blok normalisasi di bawah akan menskalakan pos pengeluaran ke 88-95% gaji.
         budgetData = {
           incomeJt: validIncome,
           location: parsed.location || targetLocation,
@@ -946,11 +1061,165 @@ ATURAN KETAT ANTI-DUPLIKASI & LOGIKA REALITAS KOTA (ANTI-BEGO):
   };
 }
 
+function hasSixGramPlagiarismOverlap(candidateText, sourceText) {
+  const norm = (t) => String(t || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').trim().split(/\s+/).filter(Boolean);
+  const srcWords = norm(sourceText);
+  const candWords = norm(candidateText);
+  if (srcWords.length < 6 || candWords.length < 6) return false;
+  const srcSixGrams = new Set();
+  for (let i = 0; i <= srcWords.length - 6; i++) {
+    srcSixGrams.add(srcWords.slice(i, i + 6).join(' '));
+  }
+  for (let i = 0; i <= candWords.length - 6; i++) {
+    if (srcSixGrams.has(candWords.slice(i, i + 6).join(' '))) return true;
+  }
+  return false;
+}
+
+function parseWaveNativeJson(rawText) {
+  const cleaned = String(rawText || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/```json/gi, '').replace(/```/g, '').trim();
+  const s = cleaned.indexOf('{');
+  const e = cleaned.lastIndexOf('}');
+  if (s !== -1 && e !== -1) {
+    try {
+      return JSON.parse(cleaned.slice(s, e + 1));
+    } catch (_) {}
+  }
+  return null;
+}
+
+/**
+ * Mode Zero-Topic Total Takeover:
+ * Menunggangi topik & meniru format penyampaian ASLI dari live Threads wave hasil scraping Zura.
+ * Zero tema/materi baku. Slide 1 = 100% murni organik untuk menaikkan insight & reply.
+ */
+async function generateWaveNativePost(options = {}) {
+  const viralWave = options.viralWave;
+  const sourceSnippet = String(viralWave?.source_snippet || viralWave?.headline || viralWave?.topic || '').trim();
+  if (!sourceSnippet || sourceSnippet.length < 20) {
+    throw new Error('generateWaveNativePost wajib menerima live viralWave dari Zura (Fail-Closed: no static topic).');
+  }
+
+  const cfg = loadZuraAdaptiveConfig();
+  const activeExp = cfg?.second_account?.active_experiment?.status === 'ACTIVE' ? cfg.second_account.active_experiment : null;
+  const dna = viralWave.delivery_dna || {};
+  const expPreferred = Array.isArray(activeExp?.preferred_delivery_formats) ? activeExp.preferred_delivery_formats : [];
+  const observedFormat = dna.observed_format || expPreferred[0] || 'relatable_observation';
+  const charMin = Math.max(60, Number(dna.target_char_min || 80));
+  const expCharMax = Number(activeExp?.max_root_chars || cfg?.second_account?.max_root_chars || 0);
+  const rawMax = expCharMax >= 110 ? Math.min(Number(dna.target_char_max || 320), expCharMax) : Number(dna.target_char_max || 240);
+  const charMax = Math.min(360, Math.max(120, rawMax));
+  const estViews = Number(viralWave.estimated_views || 0);
+  const likes = Number(viralWave.likes || 0);
+  const replies = Number(viralWave.replies || 0);
+  const exemplarBlock = getHumanStyleExemplarsBlock();
+  const experimentBlock = activeExp
+    ? `\n[EKSPERIMEN STRATEGI AKTIF ZURA (#${activeExp.experiment_id})]:\n- Hipotesis: ${activeExp.hypothesis}\n- Target format prioritas: ${(activeExp.preferred_delivery_formats || []).join(', ') || observedFormat}\n`
+    : '';
+
+  const formatGuideMap = {
+    '1_line_punch': 'Tulis 1 kalimat menohok/spontan pendek (maks ~125 karakter), langsung ke punchline tanpa basa-basi.',
+    'debate_question': 'Tulis opini/pengamatan singkat yang memancing pro-kontra nyata lalu akhiri dengan pertanyaan natural spesifik soal isu ini.',
+    'short_list': 'Gunakan susunan baris pendek/poin singkat (2-4 baris dengan newline \\n) yang gampang dibaca sekilas.',
+    'contrast_comparison': 'Pakai kontras situasi/realita dua sisi yang nyelekit tapi relevan banget dengan isu wave ini.',
+    'mini_story': 'Ceritain sudut pandang atau kejadian singkat relatable yang nyambung langsung sama fenomena di wave ini.',
+    'relatable_observation': 'Tulis celetukan observasi santai sehari-hari kayak warga Threads lagi nongkrong di timeline.'
+  };
+  const formatInstruction = formatGuideMap[observedFormat] || formatGuideMap.relatable_observation;
+
+  const extraAntiCopyHint = options.avoidPlagiarism ? '\nPERINGATAN: Percobaan sebelumnya terlalu mirip teks sumber! Gunakan diksi dan sudut pandang reaksi yang benar-benar segar.\n' : '';
+  const prompt = `
+${getZuraPersonaDirective()}
+${experimentBlock}${exemplarBlock}
+=== GELOMBANG VIRAL LIVE THREADS INDONESIA YANG HARUS DITUNGGANGI ===
+Postingan Viral Asli di Timeline (~${estViews.toLocaleString('id-ID')} est. views | ${likes} likes, ${replies} replies):
+"${sourceSnippet}"
+
+FORMAT PENYAMPAIAN ASLI YANG LAGI WORK DI THREADS SEKARANG:
+- Pola Format Terdeteksi: "${observedFormat}"
+- Instruksi Struktur: ${formatInstruction}
+- Target Panjang Alami: ${charMin} - ${charMax} karakter (maks mutlak 360 karakter)
+- Menggunakan baris baru (newline): ${dna.has_linebreaks ? 'Ya, pisah baris santai agar enak dibaca' : '1 paragraf mengalir natural'}
+${extraAntiCopyHint}
+ATURAN WAJIB AKUN @kikipunyacerita (ZERO TOPIK BAKU, NAIKIN INSIGHT DULU):
+1. Ikuti TOPIK & OBROLAN dari postingan viral di atas dengan reaksi/pengamatan baru yang 100% ORISINAL dari sudut pandangmu sendiri.
+2. DILARANG KERAS menyalin ulang / plagiat frasa panjang (>= 6 kata berurutan) dari postingan sumber! Jangan merangkum berita kayak reporter TV atau konsultan.
+3. JANGAN pernah membelokkan ke topik gaji/rincian duit kalau wave aslinya bukan soal itu!
+4. 100% ORGANIK DI SLIDE 1: DILARANG menyebut nama produk, brand toko, Shopee, "jualan-gue.vercel.app", "cek bio", atau CTA jualan di Slide 1!
+5. Bahasa: Ketikan santai manusia asli Indonesia di Threads ("gw/gue", "lu", "yg", "gak", "bgt", "sih", huruf kecil wajar, nol hashtag #).
+6. WAJIB BERDIRI SENDIRI (SELF-CONTAINED): DILARANG pakai kata tunjuk menggantung yang butuh gambar/video/konteks asli ("model gini", "video ini", "foto di atas", "berita ini", "kejadian barusan") tanpa menyebut secara jelas kejadian atau situasinya di dalam kalimatmu sendiri.
+
+Balas HANYA JSON VALID tanpa teks lain:
+{
+  "title": "ringkasan topik wave maks 6 kata",
+  "slide": "teks 1 slide utuh siap tayang di Threads",
+  "topic_tag": "live_wave"
+}
+`;
+
+  let raw = await callAiWithFallback(prompt, 0.85);
+  let parsed = parseWaveNativeJson(raw);
+  let slide = String(parsed?.slide || '').replace(/#\w+/g, '').replace(/[*_~`]/g, '').trim();
+
+  // Retry once with explicit paraphrase warning if accidental 6-gram copy occurred
+  if ((!slide || hasSixGramPlagiarismOverlap(slide, sourceSnippet)) && !options.avoidPlagiarism) {
+    raw = await callAiWithFallback(prompt + '\nULANGI: Dilarang menyalin frasa dari sumber, bikin reaksi baru yg beda kata-katanya!', 0.92);
+    parsed = parseWaveNativeJson(raw);
+    slide = String(parsed?.slide || '').replace(/#\w+/g, '').replace(/[*_~`]/g, '').trim();
+  }
+
+  if (!slide || slide.length < 35) {
+    throw new Error('generateWaveNativePost gagal menghasilkan slide yang valid dari LLM.');
+  }
+  if (hasSixGramPlagiarismOverlap(slide, sourceSnippet)) {
+    throw new Error('Draf wave_native masih terlalu mirip (>= 6 kata berurutan) dengan teks sumber.');
+  }
+  if (/(shopee|jualan-gue\.vercel\.app|link\s*bio|checkout sekarang)/i.test(slide)) {
+    throw new Error('Draf wave_native mengandung konten iklan/link di Slide 1.');
+  }
+  if (slide.length > 380) {
+    slide = slide.slice(0, 375).trimEnd();
+  }
+
+  // Soft-sell Slide 2 metadata ONLY when Zura's catalog_sync found an honest semantic bridge
+  const bridge = viralWave.monetization_bridge;
+  let productName = null;
+  let productUrl = null;
+  if (bridge && bridge.product_name && bridge.affiliate_url) {
+    productName = cleanProductName ? cleanProductName(bridge.product_name) : bridge.product_name;
+    productUrl = appendSubId
+      ? appendSubId(bridge.affiliate_url, {
+          sub_id1: 'threads_ceritakiki',
+          sub_id2: 'wave_native',
+          sub_id3: `wave_${viralWave.wave_id || 'live'}`
+        })
+      : bridge.affiliate_url;
+  }
+
+  return {
+    title: String(parsed?.title || viralWave.title || 'Obrolan Hangat Hari Ini').replace(/[*_~`#]/g, '').trim().slice(0, 80),
+    topic: sourceSnippet.slice(0, 220),
+    format_type: FORMAT_TYPES.WAVE_NATIVE,
+    topic_tag: 'live_wave',
+    observed_format: observedFormat,
+    wave_id: viralWave.wave_id || null,
+    wave_snippet: sourceSnippet,
+    target_char_max: charMax,
+    product_name: productName,
+    product_url: productUrl,
+    slides: [slide],
+    variant: 'W',
+    origin: 'live_threads_wave'
+  };
+}
+
 /**
  * Generate postingan berdasarkan format yang diminta
  */
 async function generateMixedPost(formatType, options = {}) {
   switch (formatType) {
+    case FORMAT_TYPES.WAVE_NATIVE:
+      return await generateWaveNativePost(options);
     case FORMAT_TYPES.SINGLE_LIFE_UPDATE: {
       const { generateDailyLifeUpdate } = require('./dailyLifeEngine');
       return await generateDailyLifeUpdate(options);
@@ -971,6 +1240,13 @@ async function generateMixedPost(formatType, options = {}) {
       return await generateSerializedStory(options);
     case FORMAT_TYPES.FINANCIAL_BREAKDOWN:
       return await generateFinancialBreakdown(options);
+    case 'cliffhanger_story': {
+      if (options.singleSlideOnly) {
+        const { generateDailyLifeUpdate } = require('./dailyLifeEngine');
+        return await generateDailyLifeUpdate(options);
+      }
+      return await generateSerializedStory(options);
+    }
     case FORMAT_TYPES.STORY_AFFILIATE:
     default: {
       // Panggil aiStory dengan afiliasi aktif & arketipe High-Conversion Honest Problem Solver
@@ -985,37 +1261,31 @@ async function generateMixedPost(formatType, options = {}) {
 }
 
 /**
- * Menentukan format ideal untuk setiap slot harian berbasis DATA EMPIRIS:
- * Fokus pada 3 format pemenang views tertinggi:
- * - FINANCIAL_BREAKDOWN (Avg 13.711 views, Max 73.280 views)
- * - HOT_TAKE (Avg 630 views, Max 3.506 views)
- * - MENFESS_SPILL (Reply & Debat Komunitas)
- * Semua memiliki metadata produk Trojan Horse (Slide 1 bebas link, Slide 2 disundul ThreadBumper).
+ * Menentukan format default yang seimbang antar-slot harian (tidak terkunci di financial_breakdown).
  */
 function getFormatForSlotNumber(slotNumber) {
   switch (Number(slotNumber)) {
     case 1:
-      // Slot 1 (07:30 Pagi Komuter): Hot Take / Sarkasme Realitas Pagi
       return FORMAT_TYPES.HOT_TAKE;
     case 2:
-      // Slot 2 (12:15 Makan Siang): Mesin Viral #1 - Bedah Gaji & Finansial Angka Konkret (1-Slide Bullet)
-      return FORMAT_TYPES.FINANCIAL_BREAKDOWN;
+      return FORMAT_TYPES.MENFESS_SPILL;
     case 3:
-      // Slot 3 (19:45 Malam Prime Time): Bedah Finansial / Menfess Debat Malam
-      return Math.random() < 0.65 ? FORMAT_TYPES.FINANCIAL_BREAKDOWN : FORMAT_TYPES.MENFESS_SPILL;
+      return FORMAT_TYPES.SINGLE_LIFE_UPDATE;
     case 4:
-      return FORMAT_TYPES.HOT_TAKE;
+      return FORMAT_TYPES.RECEH_DAILY;
     case 5:
-      return FORMAT_TYPES.FINANCIAL_BREAKDOWN;
+      return FORMAT_TYPES.HOT_TAKE;
     case 6:
       return FORMAT_TYPES.MENFESS_SPILL;
     default:
-      return FORMAT_TYPES.FINANCIAL_BREAKDOWN;
+      return FORMAT_TYPES.HOT_TAKE;
   }
 }
 
 module.exports = {
   FORMAT_TYPES,
+  generateWaveNativePost,
+  hasSixGramPlagiarismOverlap,
   generateHotTake,
   generateMenfessSpill,
   generateRecehDaily,

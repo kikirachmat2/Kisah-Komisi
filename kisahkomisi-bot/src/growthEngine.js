@@ -16,9 +16,11 @@ const SELF_USERNAME = (process.env.THREADS_USERNAME || 'kikipunyacerita').toLowe
  */
 async function countRealReplies(mediaId, token) {
   try {
-    const res = await fetch(`https://graph.threads.net/v1.0/${mediaId}/conversation?fields=username&access_token=${token}`, {
+    const res = await fetch(`https://graph.threads.net/v1.0/${mediaId}/conversation?fields=username`, {
+      headers: { 'Authorization': `Bearer ${token}` },
       signal: AbortSignal.timeout(10000)
     });
+    if (!res.ok) return null;
     const json = await res.json();
     if (!Array.isArray(json.data)) return null;
     return json.data.filter(c => c.username && c.username.toLowerCase() !== SELF_USERNAME).length;
@@ -62,7 +64,7 @@ async function trackAllInsights() {
       }
     }
 
-    const todayDate = new Date().toISOString().slice(0, 10);
+    const todayDate = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
     db.upsertAccountInsight(todayDate, metricsMap, rawAccount);
     results.account = metricsMap;
     console.log(`[GrowthEngine] Account insights tersimpan untuk tanggal ${todayDate}:`, metricsMap);
@@ -76,7 +78,7 @@ async function trackAllInsights() {
     }
   }
 
-  // 2. Ambil & Simpan Post Insights untuk 25 cerita terbaru yang sudah tayang
+  // 2. Ambil & Simpan Post Insights untuk 25 cerita terbaru yang sudah tayang (feedback Zura dieksekusi sekuensial agar anti-OOM)
   const publishedStories = db.getRecentPublishedStories ? db.getRecentPublishedStories(25) : db.getAllPublishedStoriesWithMediaId();
   for (const story of publishedStories) {
     try {
@@ -94,26 +96,28 @@ async function trackAllInsights() {
         }
       }
 
-      // Ganti angka replies mentah dengan balasan asli dari orang lain
       const realReplies = await countRealReplies(story.threads_media_id, token);
       if (realReplies !== null) postMetrics.replies = realReplies;
 
       db.upsertStoryInsight(story.id, story.threads_media_id, postMetrics);
       results.postsTracked++;
 
-      // Laporkan performa riil ke memori eksekutif Zura (Closed Feedback Loop)
       if (postMetrics.views > 0 || postMetrics.likes > 0) {
-        reportStoryOutcome({
+        await reportStoryOutcome({
           storyId: story.id,
           title: story.title,
           views: postMetrics.views,
           likes: postMetrics.likes,
           replies: postMetrics.replies,
           formatType: story.format_type || 'story'
-        }).catch(() => {});
+        });
       }
     } catch (err) {
-      // Post lama atau post yang baru saja tayang <1 jam mungkin belum siap insight-nya dari Meta
+      if (err.message && (/\[190\]|Session has expired|Error validating access token/i.test(err.message))) {
+        console.error('[GrowthEngine] 🚨 Meta Access Token expired saat tracking post insights:', err.message);
+        results.errors.push(`Token expired: ${err.message}`);
+        break;
+      }
     }
   }
 
@@ -136,54 +140,63 @@ async function trackAllInsights() {
  * Dipakai langsung oleh semua generator konten (aiStory, dailyLifeEngine, contentMixer) dan QC Kurator
  * agar sistem otomatis meniru pola pemenang (73rb views) dan menghindari pola yang flop (<15 views).
  */
-function buildCognitiveTuningContext() {
+function buildCognitiveTuningContext(targetFormat = null) {
   try {
-    const winners = db.getWinningStoryExamples ? db.getWinningStoryExamples(3) : [];
+    const allWinners = db.getWinningStoryExamples ? db.getWinningStoryExamples(8) : [];
     const flops = db.getUnderperformingStoryExamples ? db.getUnderperformingStoryExamples(3) : [];
     const formatStats = db.getFormatPerformanceStats ? db.getFormatPerformanceStats() : [];
+
+    // Filter exemplars agar format non-gaji TIDAK diracuni contoh "Gaji X juta:"
+    const filteredWinners = (targetFormat && targetFormat !== 'financial_breakdown')
+      ? allWinners.filter(w => w.format_type !== 'financial_breakdown' && !/^\s*gaji\s+\d/i.test(w.firstSlide || ''))
+      : allWinners;
 
     let dynamicRules = [];
     try {
       const rawRules = db.getSetting('DYNAMIC_TUNING_DIRECTIVES');
       if (rawRules) {
         const parsed = JSON.parse(rawRules);
-        if (Array.isArray(parsed)) dynamicRules = parsed;
+        if (Array.isArray(parsed)) {
+          dynamicRules = (targetFormat && targetFormat !== 'financial_breakdown')
+            ? parsed.filter(r => !/gaji\s+x\s+juta|financial_breakdown\s+wajib/i.test(String(r)))
+            : parsed;
+        }
       }
     } catch (e) {}
 
     if (dynamicRules.length === 0) {
       dynamicRules = [
-        'Tulis 100% seperti ketikan manusia asli warga Threads Indonesia: huruf kecil semua (lowercase), kalimat mengalir santai, bukan gaya rangkuman berita atau laporan AI.',
-        'Khusus format rincian gaji (financial_breakdown) wajib skimmable ("Gaji X juta di Kota:"); sedangkan untuk format opini/curhat biasa, JANGAN menjejalkan banyak angka/jam kaku seperti kalkulator.',
-        'Jangan gunakan penutup template survei bot ("kalian tim A atau tim B? spill!"); tutup dengan celetukan nyelekit, jujur, atau pertanyaan kasual tongkrongan.'
+        'Tulis 100% seperti ketikan manusia asli warga Threads Indonesia: huruf kecil santai, kalimat mengalir alami, tidak kaku seperti berita atau laporan AI.',
+        'Eksplor berbagai tema kehidupan urban, tren viral Threads, relasi, kebiasaan harian, dan kerja secara natural — JANGAN memaksakan topik gaji di setiap postingan.',
+        'Jangan gunakan penutup template survei bot ("kalian tim A atau tim B? spill!"); tutup dengan celetukan jujur atau pertanyaan obrolan yang alami.'
       ];
     }
 
-    let block = `\n=== MEMORI KOGNITIF AUTO-ADAPT (DATA EMPIRIS AKUN @kikipunyacerita) ===\n`;
-    block += `ATURAN SELF-TUNING AKTIF (WAJIB DIIKUTI):\n`;
+    let block = `\n=== MEMORI KOGNITIF AUTO-ADAPT (AKUN @kikipunyacerita) ===\n`;
+    block += `ATURAN SELF-TUNING AKTIF:\n`;
     dynamicRules.slice(0, 4).forEach((r, idx) => {
       block += `${idx + 1}. ${r}\n`;
     });
 
-    if (winners.length > 0) {
-      block += `\nCONTOH POSTINGAN PEMENANG (TERBUKTI MELEDAK DI ALGORITMA THREADS - TIRU CARA BERPIKIR & KEPADATAN FAKTA/ANGKANYA, JANGAN COPY TEKSNYA):\n`;
-      winners.slice(0, 2).forEach((w, idx) => {
+    if (filteredWinners.length > 0) {
+      block += `\nCONTOH POSTINGAN PEMENANG (TIRU ALUR NATURAL & HOOK MEMANCING OBROLAN, JANGAN COPY TEKSNYA):\n`;
+      filteredWinners.slice(0, 2).forEach((w, idx) => {
         const snippet = (w.firstSlide || '').replace(/\s+/g, ' ').slice(0, 220);
         block += `- Winner #${idx + 1} (${w.views} views, ${w.replies} replies, format: ${w.format_type || 'story'}): "${snippet}"\n`;
       });
     }
 
     if (flops.length > 0) {
-      block += `\nANTI-EXAMPLE / CONTOH POSTINGAN FLOP (SEPI <15 VIEWS - HINDARI GAYA ABSTRAK/CRINGE SEPERTI INI):\n`;
+      block += `\nANTI-EXAMPLE / CONTOH FLOP (SEPI <15 VIEWS - HINDARI GAYA ABSTRAK/CRINGE SEPERTI INI):\n`;
       flops.slice(0, 2).forEach((f, idx) => {
         const snippet = (f.firstSlide || '').replace(/\s+/g, ' ').slice(0, 180);
         block += `- Flop #${idx + 1} (${f.views} views): "${snippet}"\n`;
       });
     }
 
-    if (formatStats.length > 0) {
+    if (!targetFormat && formatStats.length > 0) {
       const topFmt = formatStats[0];
-      block += `\nFORMAT TERKUAT SAAT INI: ${topFmt.format_type} (Rata-rata ${topFmt.avg_views} views, rekor ${topFmt.max_views} views).\n`;
+      block += `\nFORMAT PERFORMA TERTINGGI SAAT INI: ${topFmt.format_type} (Rata-rata ${topFmt.avg_views} views).\n`;
     }
     block += `=====================================================================\n`;
     return block;
@@ -263,14 +276,13 @@ ${recentComments.map((c, idx) => `- @${c.author_username}: "${String(c.comment_t
 6. DAFTAR BANK TOPIK STATIS:
 ${TOPICS.map(t => `  - ${t}`).join('\n')}
 
-TUGAS KOGNITIF KAMU (TARGET KPI: MINIMAL 1.000 VIEWS PER POSTINGAN):
-1. Bandingkan secara tajam: Kenapa Postingan Pemenang bisa tembus ribuan/puluhan ribu views sedangkan Postingan Flop cuma <15 views? (Perhatikan gaya ketikan manusia asli, hook yang memicu debat warganet, rincian gaji skimmable vs tulisan kaku khas AI yang merangkum berita atau menjejalkan angka kalkulator di kalimat biasa).
-2. Kunci Algoritma Meta Threads: REPLY DEPTH & DEBATE VELOCITY adalah sinyal #1 ranking feed For You. Postingan yang banjir komentar perdebatan/quote akan otomatis dilempar ke ribuan orang luar.
-3. Rumuskan TEPAT 3 aturan instruksi prompt konkret ("dynamic_prompt_rules") yang akan disuntikkan langsung ke otak penulis AI di siklus berikutnya supaya setiap postingan baru punya DNA yang sama dengan Postingan Pemenang dan 100% bebas dari kesan Bot AI.
-   PENTING: Untuk format financial_breakdown WAJIB pakai rincian angka Rupiah bullet yang skimmable ("Gaji X juta di [Kota]:\n• ..."). Untuk format menfess/hot_take WAJIB pakai kejadian konkret nyata (hindari klise curhat kosong) dan DILARANG memakai pertanyaan penutup template ("ada yang senasib gak sih?", "kalian tim mending...", "pilih mana...").
-4. Ciptakan 5 TOPIK BARU SPESIFIK ("generated_new_topics") yang relatable buat pekerja/anak kosan Indonesia (WAJIB fokus di gaji, kosan, harga makan, komuter, freelance, dan dinamika kantor/atasan. DILARANG keras isu politik, pemerintah, DPR, pejabat, atau kriminal).
-5. Pilih 3-5 "recommended_priority_topics" dari Daftar Bank Topik Statis di atas.
-6. Urutkan 3 format terbaik di "winning_formats" berdasarkan data performa di atas.
+TUGAS KOGNITIF KAMU (TARGET KPI: EKSPLORASI MULTI-NICHE & INTERAKSI ALAMI):
+1. Bandingkan secara tajam: Kenapa Postingan Pemenang bisa memancing diskusi sedangkan Postingan Flop sepi? (Perhatikan gaya ketikan manusia asli, kejelasan situasi, dan relevansi dengan tren Threads Indonesia terbaru).
+2. PENTING (ANTI-STAGNASI NICHE): Akun @kikipunyacerita TIDAK BOLEH terkunci di 1 tema gaji/finansial saja! Cari sudut obrolan yang lagi ramai di Threads Indonesia (lifestyle, hubungan/kencan, drama sosial, budaya nongkrong/kafe, komuter/kota, dinamika kerja, hobi/olahraga, kebiasaan digital).
+3. Rumuskan TEPAT 3 aturan instruksi gaya bahasa umum ("dynamic_prompt_rules") yang membuat tulisan terasa seperti curhatan/obrolan santai manusia di HP. DILARANG membuat aturan yang memaksa semua postingan memakai format "Gaji X juta di [Kota]:"!
+4. Ciptakan 5 TOPIK BARU SPESIFIK ("generated_new_topics") LINTAS NICHE (maksimal 1 topik soal uang/gaji, 4 lainnya WAJIB tema non-gaji yang dekat sama keseharian audiens urban & tren sosmed; dilarang isu politik/kriminal).
+5. Pilih 3-5 "recommended_priority_topics" dari Daftar Bank Topik Statis di atas yang beragam (bukan gaji semua).
+6. Urutkan 3 format terbaik di "winning_formats" dengan menjaga keberagaman format.
 
 Keluarkan HANYA JSON valid persis sesuai struktur ini:
 {
@@ -281,21 +293,21 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
   ],
   "actionable_strategy": "Langkah adaptasi konkret yang langsung diterapkan sistem hari ini",
   "dynamic_prompt_rules": [
-    "Aturan wajib 1 untuk penulis AI (spesifik & terukur)",
+    "Aturan wajib 1 untuk penulis AI (gaya manusia santai & beragam)",
     "Aturan wajib 2 untuk penulis AI",
     "Aturan wajib 3 untuk penulis AI"
   ],
   "generated_new_topics": [
-    "Topik baru spesifik 1 (lengkap dengan konteks & angka/konflik nyata)",
-    "Topik baru spesifik 2",
-    "Topik baru spesifik 3",
-    "Topik baru spesifik 4",
+    "Topik baru spesifik 1 (non-gaji: gaya hidup / tren / budaya kerja)",
+    "Topik baru spesifik 2 (relasi / kebiasaan sosial / urban)",
+    "Topik baru spesifik 3 (kos / lingkungan / hobi / hiburan)",
+    "Topik baru spesifik 4 (fenomena fyp / teknologi sehari-hari)",
     "Topik baru spesifik 5"
   ],
   "winning_formats": [
-    "financial_breakdown",
+    "hot_take",
     "menfess_spill",
-    "anonymous_curhat_story"
+    "single_life_update"
   ],
   "recommended_priority_topics": [
     "Nama Topik dari Bank Statis 1",
@@ -321,7 +333,7 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
           model: 'openai/gpt-oss-120b',
           messages: [{ role: 'user', content: prompt }],
           response_format: { type: 'json_object' },
-          temperature: 0.35
+          temperature: 0.45
         })
       });
 
@@ -337,23 +349,28 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
     }
   }
 
-  // 2. Fallback ke Gemini 2.5 Flash
+  // 2. Fallback ke Gemini
   if (!strategyData && GEMINI_API_KEY) {
     try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-3.1-flash-lite'}:generateContent?key=${GEMINI_API_KEY}`, {
+      const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': GEMINI_API_KEY
+        },
         signal: AbortSignal.timeout(18000),
         body: JSON.stringify({
           contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.35 }
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.45 }
         })
       });
       if (res.ok) {
         const json = await res.json();
-        const content = json.candidates?.[0]?.content?.parts?.[0]?.text;
+        const parts = json.candidates?.[0]?.content?.parts || [];
+        const content = parts.filter(p => !p.thought && p.text).map(p => p.text).join('');
         if (content) {
-          strategyData = JSON.parse(content.replace(/```json/g, '').replace(/```/g, '').trim());
+          strategyData = JSON.parse(content.replace(/```json/gi, '').replace(/```/g, '').trim());
         }
       }
     } catch (e) {
@@ -374,7 +391,7 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
         body: JSON.stringify({
           model: 'openrouter/free',
           messages: [{ role: 'user', content: prompt + '\n\nBalas HANYA string JSON.' }],
-          temperature: 0.35
+          temperature: 0.45
         })
       });
 
@@ -382,7 +399,7 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
         const json = await res.json();
         const content = json.choices?.[0]?.message?.content;
         if (content) {
-          const clean = content.replace(/```json/g, '').replace(/```/g, '').trim();
+          const clean = content.replace(/```json/gi, '').replace(/```/g, '').trim();
           strategyData = JSON.parse(clean);
         }
       }
@@ -393,33 +410,32 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
 
   if (!strategyData) {
     strategyData = {
-      summary: 'Data empiris menunjukkan postingan dengan rincian angka rupiah konkret (bedah gaji & biaya hidup) mendominasi mutlak dibanding keluhan abstrak.',
+      summary: 'Akun terus mengeksplorasi isu viral FYP Threads lintas niche dengan bahasa percakapan alami yang memicu obrolan di kolom komentar.',
       key_learnings: [
-        'Postingan dengan rincian angka rupiah skimmable mendorong audiens berhenti scroll dan berdebat di kolom reply.',
-        'Kalimat pembuka yang abstrak atau penuh kata slang beruntun langsung dilewati algoritma For You.'
+        'Variasi topik harian (kerja, kosan, lifestyle, budaya urban) menjaga audiens tidak bosan dengan template gaji berulang.',
+        'Kalimat pembuka spontan satu adegan konkret mendapat respons lebih baik daripada esai abstrak.'
       ],
-      actionable_strategy: 'Tunggangi semua isu viral real-time tanpa filter, gunakan ketikan lowercase natural warga Threads, dan maksimalkan format dengan hit-rate tertinggi.',
+      actionable_strategy: 'Ikuti tren real-time FYP Threads lintas niche dengan gaya tulisan kasual tanpa mengunci 1 topik terus-menerus.',
       dynamic_prompt_rules: [
-        'Tulis 100% seperti ketikan manusia asli warga Threads Indonesia: huruf kecil semua (lowercase), mengalir santai, jangan merangkum berita atau menjejalkan banyak angka kaku seperti robot.',
-        'Tulis dengan nada jujur/nyelekit khas tongkrongan Jakarta tanpa menumpuk kata slang dan tanpa memanggil diri sendiri Ki.',
+        'Tulis 100% seperti ketikan manusia asli warga Threads Indonesia: huruf kecil santai, mengalir, jangan merangkum berita atau menjejalkan banyak angka kaku seperti robot.',
+        'Tulis dengan sudut pandang yang jujur dan relatable lintas topik (lifestyle, kerja, hubungan, kosan, tren viral) tanpa memanggil diri sendiri Ki.',
         'Hindari penutup template "kalian tim A atau B? spill!"; gunakan pertanyaan debat natural atau celetukan jujur.'
       ],
       generated_new_topics: [
-        'Simulasi Gaji 6.8 Juta Anak Perantauan di Jakarta: Potongan Kosan 1.7 Juta, KRL, Kirim Ortu, Sisa Tabungan Cuma 400 Ribu',
-        'Dilema Reimburse Kantor Belum Cair Berminggu-minggu Padahal Saldo Rekening Pribadi Udah Kritis Menjelang Tanggal Tua',
-        'Teman Kantor Pinjam Duit Buat Nombok Paylater Bilangnya Ganti Tanggal 25 Tapi Malah Pamer Beli Barang Baru di Story',
-        'Realita Biaya Nikah Sederhana vs Tuntutan Keluarga Besar yang Minta Resepsi Mewah Tanpa Mau Ikut Patungan',
-        'Atasan Minta Standby Revisi Hari Sabtu Tanpa Hitungan Lembur Padahal Kontrak Kerja Jelas Senin-Jumat'
+        'Kebiasaan nongkrong di coffee shop berjam-jam kerja remote modal satu kopi tapi colokan dipake tiga device',
+        'Rekan kerja kirim chat jam 9 malam diawali "maaf ganggu" padahal besok pagi juga masih bisa dibahas',
+        'FOMO ikut trend lari/olahraga weekend mahal dari outfit sampai sepatu tapi baru sebulan sepatunya pensiun',
+        'Teman satu kontrakan yang AC kamarnya nyala 24 jam tapi giliran token bunyi minta patungan dibagi rata',
+        'Kondangan di akhir bulan pas jadwal acara teman numpuk di satu minggu yang sama'
       ],
       winning_formats: [
-        'financial_breakdown',
+        'hot_take',
         'menfess_spill',
-        'anonymous_curhat_story'
+        'single_life_update'
       ],
       recommended_priority_topics: [
-        'Spill Gaji Karyawan Berujung Dikucilkan (Karyawan baru gaji lebih tinggi dari senior yang loyal 4 tahun)',
-        'Teman Pinjam Uang Pura-pura Amnesia (Ditagih beralasan lagi susah tapi update story liburan dan makan enak)',
-        'Drama Token Listrik Jebol di Kontrakan (Teman sekamar nyalain AC 24 jam tapi maunya patungan listrik rata)'
+        'Drama Token Listrik Jebol di Kontrakan (Teman sekamar nyalain AC 24 jam tapi maunya patungan listrik rata)',
+        'Spill Kebiasaan Kerja Unik di Kantor yang Bikin Geleng-Geleng'
       ]
     };
   }
@@ -427,11 +443,16 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
   // Simpan hasil strategi ke database
   db.recordStrategyLog(strategyData.summary, strategyData.actionable_strategy, strategyData.recommended_priority_topics);
 
-  // 1. Simpan Dynamic Prompt Rules (Aturan Self-Tuning yang langsung mengubah prompt generator)
+  // 1. Simpan Dynamic Prompt Rules (filter aturan paksaan format Gaji X juta global)
   if (Array.isArray(strategyData.dynamic_prompt_rules) && strategyData.dynamic_prompt_rules.length > 0) {
-    const cleanRules = strategyData.dynamic_prompt_rules.map(r => String(r).trim()).filter(Boolean).slice(0, 5);
-    db.setSetting('DYNAMIC_TUNING_DIRECTIVES', JSON.stringify(cleanRules));
-    console.log('[GrowthEngine] 🧠 Dynamic Prompt Directives diperbarui otomatis:', cleanRules);
+    const cleanRules = strategyData.dynamic_prompt_rules
+      .map(r => String(r).trim())
+      .filter(r => r && !/gaji\s+x\s+juta|wajib dimulai dengan format/i.test(r))
+      .slice(0, 5);
+    if (cleanRules.length > 0) {
+      db.setSetting('DYNAMIC_TUNING_DIRECTIVES', JSON.stringify(cleanRules));
+      console.log('[GrowthEngine] 🧠 Dynamic Prompt Directives diperbarui otomatis:', cleanRules);
+    }
   }
 
   // 2. Simpan Generated New Topics (Tanpa filter/guardrail topik)
@@ -451,9 +472,13 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
     db.setSetting('WINNING_FORMATS_RANK', JSON.stringify(strategyData.winning_formats));
   }
 
-  // 4. Simpan Priority Topics dari Bank Statis
+  // 4. Simpan Priority Topics (dukung match parsial ke TOPICS + terima topik AI yang bersih)
   const validTopics = Array.isArray(strategyData.recommended_priority_topics)
-    ? strategyData.recommended_priority_topics.filter(t => TOPICS.includes(t))
+    ? strategyData.recommended_priority_topics
+        .map(rec => String(rec || '').trim())
+        .filter(rec => rec.length >= 10)
+        .map(rec => TOPICS.find(t => t.toLowerCase() === rec.toLowerCase() || t.toLowerCase().includes(rec.toLowerCase().slice(0, 24))) || rec)
+        .slice(0, 5)
     : [];
   strategyData.recommended_priority_topics = validTopics;
   if (validTopics.length > 0) {
@@ -549,44 +574,20 @@ async function syncNicheAnalytics() {
 }
 
 /**
- * Algoritma Adaptif: Mengevaluasi performa niche dan mengunci (auto-lock) gelombang viral baru
- * Prinsip:
- * 1. Exploitation Lock: Kunci niche pemenang (avg_views >= 50) agar slot performa tinggi terjaga.
- * 2. Continuous Exploration: Jangan terpaku di 1 niche; terus uji niche baru (50% slot harian).
- * 3. Wave Cooldown: Jika niche yang dikunci mendingin drastis, buka kunci untuk digantikan pilar baru.
+ * Anti-Lock Exploration Mode untuk Akun Kedua:
+ * Menjaga akun tetap terbuka terhadap eksplorasi lintas niche dan tren FYP Threads (Max Locked = 0),
+ * sekaligus membuka kunci niche lama agar tidak terjebak echo chamber 1 tema.
  */
 async function evaluateAndLockWinningNiches() {
   const allNiches = db.getAllNiches();
   if (allNiches.length === 0) return { locked: [], exploring: [] };
 
-  const totalViews = allNiches.reduce((acc, n) => acc + (n.total_views || 0), 0);
-  const totalPosts = allNiches.reduce((acc, n) => acc + (n.total_posts || 0), 0);
-  const overallAvgViews = totalPosts > 0 ? (totalViews / totalPosts) : 0;
-
-  const newlyLocked = [];
   const newlyUnlocked = [];
-
   for (const n of allNiches) {
-    // 1. Cek promosi niche eksplorasi ke LOCKED jika performa viral terbukti
-    // Syarat: minimal 2 post diuji, dan avg_views >= 50 atau >= 1.25x rata-rata akun
-    if (!n.is_locked && n.total_posts >= 2) {
-      if (n.avg_views >= 50 || (overallAvgViews > 0 && n.avg_views >= 1.25 * overallAvgViews)) {
-        db.setNicheLock(n.niche_tag, true, `Auto-Locked: Rata-rata ${n.avg_views} views (Gelombang Viral Terbukti)`);
-        newlyLocked.push(n.niche_tag);
-        console.log(`[GrowthEngine] 🚀 Auto-Locking Niche "${n.niche_tag}"! Performa rata-rata: ${n.avg_views} views.`);
-      }
-    }
-
-    // 2. Cek apakah ada pilar terkunci yang gelombangnya mendingin drastis (Wave Cooldown)
-    // Syarat: minimal 6 post, dan avg_views turun di bawah 15 views
-    // Pengecualian: pertahankan minimal 2 niche terkunci (core anchor finansial / krl)
-    if (n.is_locked && n.total_posts >= 6 && n.avg_views < 15) {
-      const lockedCount = allNiches.filter(x => x.is_locked).length;
-      if (lockedCount > 2) {
-        db.setNicheLock(n.niche_tag, false, `Auto-Unlocked: Gelombang mereda (${n.avg_views} views), kembali ke rotasi eksplorasi`);
-        newlyUnlocked.push(n.niche_tag);
-        console.log(`[GrowthEngine] 🌊 Auto-Unlocking Niche "${n.niche_tag}" untuk eksplorasi ulang.`);
-      }
+    if (n.is_locked) {
+      db.setNicheLock(n.niche_tag, false, 'Open Exploration Policy: Anti-Lock Lintas Niche Aktif');
+      newlyUnlocked.push(n.niche_tag);
+      console.log(`[GrowthEngine] 🔓 Membuka kunci niche "${n.niche_tag}" demi eksplorasi lintas tren Threads.`);
     }
   }
 
@@ -594,7 +595,7 @@ async function evaluateAndLockWinningNiches() {
   const currentExploring = db.getExploringNiches();
 
   return {
-    newlyLocked,
+    newlyLocked: [],
     newlyUnlocked,
     currentLocked,
     currentExploring
@@ -610,12 +611,12 @@ function getViewTarget() {
 }
 
 /**
- * Hit-rate per format terhadap target views (dipakai Bandit Allocator).
- * Skor Bayesian (hits+1)/(posts+2) supaya format dengan sampel kecil tidak langsung dicap jelek/bagus.
+ * Hit-rate per format terhadap target views berbasis rolling window 14 hari (fallback 30d / all-time jika sampel < 5).
+ * Skor Bayesian (hits+1)/(posts+2) agar postingan lama tidak memonopoli format selamanya.
  */
 function getFormatHitRates(target = getViewTarget()) {
   try {
-    const rows = db.db.prepare(`
+    let rows = db.db.prepare(`
       SELECT COALESCE(s.format_type, 'story_affiliate') as format_type,
              COUNT(s.id) as posts,
              SUM(CASE WHEN COALESCE(i.views, 0) >= ? THEN 1 ELSE 0 END) as hits,
@@ -623,9 +624,26 @@ function getFormatHitRates(target = getViewTarget()) {
       FROM stories s
       LEFT JOIN story_insights i ON s.id = i.story_id
       WHERE s.status = 'published' AND s.threads_media_id IS NOT NULL
-        AND s.published_at <= datetime('now', '-6 hours')
+        AND datetime(s.published_at) >= datetime('now', '-14 days')
+        AND datetime(s.published_at) <= datetime('now', '-6 hours')
       GROUP BY COALESCE(s.format_type, 'story_affiliate')
     `).all(target);
+
+    const totalRecent = rows.reduce((acc, r) => acc + (r.posts || 0), 0);
+    if (totalRecent < 5) {
+      rows = db.db.prepare(`
+        SELECT COALESCE(s.format_type, 'story_affiliate') as format_type,
+               COUNT(s.id) as posts,
+               SUM(CASE WHEN COALESCE(i.views, 0) >= ? THEN 1 ELSE 0 END) as hits,
+               ROUND(AVG(COALESCE(i.views, 0)), 1) as avg_views
+        FROM stories s
+        LEFT JOIN story_insights i ON s.id = i.story_id
+        WHERE s.status = 'published' AND s.threads_media_id IS NOT NULL
+          AND datetime(s.published_at) <= datetime('now', '-6 hours')
+        GROUP BY COALESCE(s.format_type, 'story_affiliate')
+      `).all(target);
+    }
+
     const map = {};
     for (const r of rows) {
       map[r.format_type] = {
@@ -642,40 +660,21 @@ function getFormatHitRates(target = getViewTarget()) {
 }
 
 /**
- * Bandit Allocator (Thompson-style sederhana): pilih format organik untuk slot non-affiliate.
- * Exploit format yang paling sering tembus target, tapi tetap eksplor 20% agar tidak terjebak 1 format.
+ * Bandit Allocator berimbang: eksplor 35% + tanpa bias permanen ke 1 format gaji.
  */
 function chooseAdaptiveFormat(candidates, fallback) {
   if (!Array.isArray(candidates) || candidates.length === 0) return fallback;
   const rates = getFormatHitRates();
 
-  // Boost proven winning format from Zura contrastive learner (learned_strategy.json)
-  let provenWinnerArm = '';
-  try {
-    const stratPaths = [
-      '/home/ubuntu/zura-core/data/learned_strategy.json',
-      path.join(__dirname, '../../../Personal AI/data/learned_strategy.json')
-    ];
-    for (const sp of stratPaths) {
-      if (fs.existsSync(sp)) {
-        const strat = JSON.parse(fs.readFileSync(sp, 'utf8'));
-        provenWinnerArm = String(strat?.best_feature_arms?.[0]?.arm || '');
-        break;
-      }
-    }
-  } catch (e) {}
-
-  if (Math.random() < 0.2) {
+  if (Math.random() < 0.35) {
     return candidates[Math.floor(Math.random() * candidates.length)];
   }
   let best = fallback;
   let bestScore = -1;
   for (const f of candidates) {
     const r = rates[f] || { score: 0.5, posts: 0 };
-    // Noise sebanding ketidakpastian (sampel kecil = noise besar)
-    const noise = (Math.random() - 0.5) * (1 / Math.sqrt((r.posts || 0) + 1)) * 0.3;
-    const learnerBoost = (provenWinnerArm.startsWith('financial_breakdown') && f === 'financial_breakdown') ? 0.35 : 0;
-    const s = r.score + learnerBoost + noise;
+    const noise = (Math.random() - 0.5) * (1 / Math.sqrt((r.posts || 0) + 1)) * 0.35;
+    const s = r.score + noise;
     if (s > bestScore) {
       bestScore = s;
       best = f;
@@ -866,9 +865,9 @@ function getAdaptiveAffiliateStatus() {
   } catch (err) {
     return {
       tier: 'BASELINE',
-      quota: 1,
-      allowedSlots: [3],
-      reason: `Fallback pengaman: ${err.message}`,
+      quota: 0,
+      allowedSlots: [],
+      reason: `Fallback fail-safe tanpa iklan: ${err.message}`,
       metrics: {}
     };
   }
