@@ -453,7 +453,14 @@ async function generateAnonymousCurhatStory(options = {}) {
   let trackedUrl = null;
   let adCopy = '';
   if (attachProduct) {
-    product = db.getRandomProduct();
+    const angleLower = `${storyAngle.type || ''} ${storyAngle.name || ''}`.toLowerCase();
+    let angleCategories = ['Kerja & Kantor', 'Elektronik & Gadget', 'Gaya Hidup & Botol'];
+    if (/kos|kamar|tidur|rumah/.test(angleLower)) {
+      angleCategories = ['Rumah Tangga & Kosan', 'Perabot & Kosan', 'Gaya Hidup & Botol'];
+    } else if (/makan|kopi|jajan|gaji|hemat/.test(angleLower)) {
+      angleCategories = ['Gaya Hidup & Botol', 'Camilan & Makanan', 'Kerja & Kantor'];
+    }
+    product = db.getRandomProduct(angleCategories);
     if (product && product.affiliate_url) {
       trackedUrl = appendSubId(product.affiliate_url, {
         sub_id1: 'threads_ceritakiki',

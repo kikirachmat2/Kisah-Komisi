@@ -2190,7 +2190,7 @@ cron.schedule('30 3 * * *', () => {
 cron.schedule('10 4,6,9,11,14,17,19,21 * * *', async () => {
   console.log('[WaveChaser] 🌊 Memindai isu tren real-time Indonesia untuk konten Threads...');
   try {
-    await scanThreadsViralTrends(true);
+    await scanThreadsViralTrends(false);
   } catch (err) {
     console.warn('[WaveChaser] Gagal memindai isu viral berkala:', err.message);
   }

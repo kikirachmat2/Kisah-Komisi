@@ -565,38 +565,58 @@ module.exports = {
 
   // Product bank helper (epsilon-greedy: 60% pemenang komisi, 40% eksplorasi produk yang jarang dipakai)
   getRandomProduct: (categoriesOrTopic) => {
+    const JUNK_PRODUCT_RE = /netpot|hidroponik|polymailer|double\s*tape|punch\s*bowl|lakban|bubble\s*wrap/i;
+    const allActive = db.prepare(`SELECT * FROM product_bank WHERE active = 1`).all()
+      .filter(p => !JUNK_PRODUCT_RE.test(`${p.name || ''} ${p.category || ''}`));
+
+    if (allActive.length === 0) return null;
+
     const exploreMode = Math.random() < 0.4;
-    const orderClause = exploreMode
-      ? 'ORDER BY times_used ASC, RANDOM()'
-      : 'ORDER BY COALESCE(total_commission, 0) DESC, times_used ASC, RANDOM()';
+    const sortFn = (a, b) => {
+      if (!exploreMode) {
+        const commDiff = Number(b.total_commission || 0) - Number(a.total_commission || 0);
+        if (commDiff !== 0) return commDiff;
+      }
+      const usedDiff = Number(a.times_used || 0) - Number(b.times_used || 0);
+      if (usedDiff !== 0) return usedDiff;
+      return Math.random() - 0.5;
+    };
 
     let prod = null;
-    if (Array.isArray(categoriesOrTopic) && categoriesOrTopic.length > 0) {
-      const placeholders = categoriesOrTopic.map(() => 'category LIKE ?').join(' OR ');
-      const params = categoriesOrTopic.map(c => `%${c}%`);
-      prod = db.prepare(`
-        SELECT * FROM product_bank 
-        WHERE active = 1 AND (${placeholders})
-        ${orderClause}
-        LIMIT 1
-      `).get(...params);
-    } else if (typeof categoriesOrTopic === 'string' && categoriesOrTopic.trim()) {
-      prod = db.prepare(`
-        SELECT * FROM product_bank 
-        WHERE active = 1 AND category LIKE ? 
-        ${orderClause}
-        LIMIT 1
-      `).get(`%${categoriesOrTopic}%`);
+    const hasFilter = (Array.isArray(categoriesOrTopic) && categoriesOrTopic.length > 0)
+      || (typeof categoriesOrTopic === 'string' && categoriesOrTopic.trim().length > 0);
+
+    if (hasFilter) {
+      const terms = (Array.isArray(categoriesOrTopic) ? categoriesOrTopic : [categoriesOrTopic])
+        .map(t => String(t || '').toLowerCase().trim())
+        .filter(Boolean);
+      const keywords = Array.from(new Set(
+        terms.flatMap(t => t.split(/[^a-z0-9]+/).filter(w => w.length >= 3))
+      ));
+
+      const scored = allActive.map(p => {
+        const cat = String(p.category || '').toLowerCase();
+        const nameDesc = `${p.name || ''} ${p.description || ''}`.toLowerCase();
+        let score = 0;
+        for (const t of terms) {
+          if (cat && (cat === t || cat.includes(t) || t.includes(cat))) {
+            score += 6;
+          }
+        }
+        for (const kw of keywords) {
+          if (nameDesc.includes(kw)) score += 3;
+        }
+        return { p, score };
+      }).filter(x => x.score >= 6);
+
+      if (scored.length === 0) return null;
+      scored.sort((a, b) => (b.score - a.score) || sortFn(a.p, b.p));
+      prod = scored[0].p;
+    } else {
+      allActive.sort(sortFn);
+      prod = allActive[0];
     }
 
-    if (!prod) {
-      prod = db.prepare(`
-        SELECT * FROM product_bank 
-        WHERE active = 1 
-        ${orderClause}
-        LIMIT 1
-      `).get();
-    }
     if (prod) {
       db.prepare(`UPDATE product_bank SET times_used = times_used + 1 WHERE id = ?`).run(prod.id);
     }

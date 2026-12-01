@@ -41,9 +41,8 @@ async function refreshThreadsToken() {
     throw new Error('Tidak ada access token Threads yang tersedia di database atau .env.');
   }
 
-  const url = `https://graph.threads.net/refresh_access_token?grant_type=th_refresh_token`;
+  const url = `https://graph.threads.net/refresh_access_token?grant_type=th_refresh_token&access_token=${encodeURIComponent(currentToken)}`;
   const res = await fetch(url, {
-    headers: { 'Authorization': `Bearer ${currentToken}` },
     signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
   });
   const data = await safeParseJsonResponse(res);
