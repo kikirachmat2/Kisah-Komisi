@@ -29,13 +29,12 @@ function loadZuraAdaptiveConfig() {
 function getZuraPersonaDirective() {
   const cfg = loadZuraAdaptiveConfig();
   const sec = cfg?.second_account;
-  if (sec?.persona_takeout_active && sec?.persona_directive) {
-    const extraRules = Array.isArray(sec.dynamic_prompt_directives)
-      ? '\nATURAN ADAPTIF ZURA:\n' + sec.dynamic_prompt_directives.map((r, i) => `${i + 1}. ${r}`).join('\n')
-      : '';
-    return `MODE ZURA FULL CONTROL (PERSONA TAKEOUT AKTIF):\n${sec.persona_directive}${extraRules}`;
-  }
-  return 'Kamu adalah warganet aktif Indonesia (@kikipunyacerita) yang tajam, realistis, dan bebas membahas topik viral apa saja demi memancing diskusi tertinggi.';
+  const extraRules = Array.isArray(sec?.dynamic_prompt_directives) && sec.dynamic_prompt_directives.length > 0
+    ? '\nATURAN ADAPTIF ZURA:\n' + sec.dynamic_prompt_directives.map((r, i) => `${i + 1}. ${r}`).join('\n')
+    : '';
+  const basePersona = sec?.persona_directive
+    || 'Kamu adalah warganet aktif Indonesia (@kikipunyacerita) yang tajam, realistis, dan bebas membahas topik viral apa saja demi memancing diskusi tertinggi.';
+  return `${basePersona}${extraRules}`;
 }
 
 function getHumanStyleExemplarsBlock() {

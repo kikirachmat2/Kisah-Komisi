@@ -1525,7 +1525,9 @@ async function prepareAndNotifyVetoSlot(slotTime, label, slotNumber = null) {
       const isoUtc = r.published_at.includes('T') ? r.published_at : r.published_at.replace(' ', 'T') + 'Z';
       return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
     }).length;
-    if (todayWibCount >= maxPostsPerDay || (maxPostsPerDay <= 2 && slotConf.slotNumber > maxPostsPerDay)) {
+    const slotDisabled = (maxPostsPerDay === 1 && slotConf.slotNumber !== 3)
+      || (maxPostsPerDay === 2 && slotConf.slotNumber === 1);
+    if (todayWibCount >= maxPostsPerDay || slotDisabled) {
       console.log(`[VetoWindow] Kuota harian Zura (${maxPostsPerDay} post/hari) sudah terpenuhi atau slot #${slotConf.slotNumber} dinonaktifkan. Skip produksi & veto alert.`);
       return;
     }
@@ -1707,7 +1709,9 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
       const isoUtc = r.published_at.includes('T') ? r.published_at : r.published_at.replace(' ', 'T') + 'Z';
       return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
     }).length;
-    if (todayWibCount >= maxPostsPerDay || (maxPostsPerDay <= 2 && slotConf.slotNumber > maxPostsPerDay)) {
+    const slotDisabled = (maxPostsPerDay === 1 && slotConf.slotNumber !== 3)
+      || (maxPostsPerDay === 2 && slotConf.slotNumber === 1);
+    if (todayWibCount >= maxPostsPerDay || slotDisabled) {
       console.warn(`[Scheduler] Kuota harian Zura tercapai (${todayWibCount}/${maxPostsPerDay} post) atau slot #${slotConf.slotNumber} nonaktif. Slot ${label} dilewati.`);
       return;
     }
@@ -2146,7 +2150,7 @@ cron.schedule('0 3 1,15 * *', async () => {
 // Membalas komentar netizen secara selektif dengan persona Kiki Rachmat
 // Dilengkapi guardrails ketat: Max 3/post, max 10/hari, zero toxicity
 // ==========================================
-cron.schedule('45 8,10,12,14,16,18,20,22 * * *', async () => {
+cron.schedule('*/10 * * * *', async () => {
   const userId = process.env.THREADS_USER_ID;
   if (!userId) return;
   console.log('[AutoReply] Menjalankan scan komentar masuk di Threads...');
