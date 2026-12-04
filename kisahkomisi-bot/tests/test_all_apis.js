@@ -5,8 +5,8 @@ async function testGemini() {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return { name: 'Google Gemini', status: 'FAILED', error: 'No GEMINI_API_KEY' };
   
-  const model = 'gemini-2.5-flash';
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+  const model = 'gemini-3.5-flash-lite';
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
   const prompt = 'Halo Gemini, buatkan 1 kalimat hook pembuka menfess Threads tentang teman kosan jorok.';
 
   try {

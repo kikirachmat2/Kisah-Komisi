@@ -2,10 +2,7 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const db = require('./database');
 const { publishTextPost, getActiveAccessToken, fetchPostPermalink } = require('./threads');
-
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+const { callFastText } = require('./llmPool');
 
 // Topik cadangan jika RSS offline
 const EVERGREEN_TOPICS = [
@@ -119,93 +116,14 @@ ATURAN BIAR 100% KAYAK KETIKAN MANUSIA ASLI (BUKAN BOT AI):
 6. Output HANYA teks postingan langsung tanpa tanda kutip.
 `;
 
-  // 1. Coba Groq LPU (openai/gpt-oss-120b) — cepat & natural
-  if (GROQ_API_KEY) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${GROQ_API_KEY}`
-        },
-        signal: AbortSignal.timeout(12000),
-        body: JSON.stringify({
-          model: 'openai/gpt-oss-120b',
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.8
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.choices?.[0]?.message?.content?.trim();
-        const clean = text ? text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase() : '';
-        if (isValidHotTake(clean)) return clean;
-        console.warn(`[HotTakes] Hasil Groq tidak lolos validasi ("${clean}")`);
-      }
-    } catch (e) {
-      console.warn('[HotTakes] Groq fallback error:', e.message);
-    }
+  const res = await callFastText(prompt, { temperature: 0.8 });
+  if (res && res.text) {
+    const clean = res.text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
+    if (isValidHotTake(clean)) return clean;
+    console.warn(`[HotTakes] Hasil ${res.provider} tidak lolos validasi ("${clean}")`);
   }
 
-  // 2. Fallback ke Gemini 2.5 Flash
-  if (GEMINI_API_KEY) {
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-2.5-flash'}:generateContent?key=${GEMINI_API_KEY}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            maxOutputTokens: 600,
-            temperature: 0.8,
-          }
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-        const clean = text ? text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase() : '';
-        if (isValidHotTake(clean)) return clean;
-      }
-    } catch (e) {}
-  }
-
-  // 3. Fallback ke OpenRouter (Free tier)
-  if (OPENROUTER_API_KEY) {
-    try {
-      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${OPENROUTER_API_KEY}`
-        },
-        signal: AbortSignal.timeout(12000),
-        body: JSON.stringify({
-          model: 'openrouter/free',
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.8
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.choices?.[0]?.message?.content?.trim();
-        const clean = text ? text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase() : '';
-        if (isValidHotTake(clean)) return clean;
-        console.warn(`[HotTakes] Hasil OpenRouter tidak lolos validasi ("${clean}")`);
-      }
-    } catch (e) {
-      console.warn('[HotTakes] OpenRouter fallback error:', e.message);
-    }
-  }
-
-  // Fallback kurasi tinggi yang pasti valid & manusiawi
-  const fallbackList = [
-    `tiap buka timeline hari ini isinya bikin elus dada semua. antara mau ikutan komen julid atau fokus nyari duit aja biar waras.`,
-    `mau sok-sokan cuek sama keadaan tapi pas buka m-banking langsung sadar diri. hidup makin mahal tapi drama di timeline gak pernah libur.`,
-    `realitas pekerja zaman sekarang: berangkat gelap pulang gelap, pas buka hp isinya berita yang makin bikin pusing kepala.`
-  ];
-  return fallbackList[Math.floor(Math.random() * fallbackList.length)];
+  throw new Error('HotTakes: semua AI provider gagal menghasilkan hot take valid.');
 }
 
 /**

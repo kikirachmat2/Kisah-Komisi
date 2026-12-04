@@ -15,13 +15,14 @@ const w = socialRadar.normalizeValidatedWave({ snippet: 'gaji pas-pasan di jakar
 assert.strictEqual(w.topic_tag, 'finansial');
 assert.notStrictEqual(w.topic_tag, 'live_wave');
 
-// 3. No invalid gemini-3.5-flash-lite or gemini-3.1-flash-lite defaults in src/
+// 3. No retired 404 models (gemini-2.5-*) or ?key= URL leaks in src/
 const srcDir = path.join(__dirname, '../src');
 for (const f of fs.readdirSync(srcDir)) {
   if (!f.endsWith('.js')) continue;
   const txt = fs.readFileSync(path.join(srcDir, f), 'utf8');
-  assert(!txt.includes('gemini-3.5-flash-lite'), `Invalid gemini-3.5-flash-lite in ${f}`);
-  assert(!txt.includes('gemini-3.1-flash-lite'), `Invalid gemini-3.1-flash-lite in ${f}`);
+  assert(!txt.includes('gemini-2.5-flash'), `Retired gemini-2.5-flash in ${f}`);
+  assert(!txt.includes('gemini-2.5-pro'), `Retired gemini-2.5-pro in ${f}`);
+  assert(!txt.includes('?key='), `API key in URL query string in ${f}`);
 }
 
 console.log('KISAH_KOMISI_UNFREEZE_TESTS_PASSED');

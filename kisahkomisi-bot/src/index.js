@@ -1246,47 +1246,9 @@ Keluarkan HANYA JSON:
 `;
 
   try {
-    let resultJson = null;
-
-    if (process.env.GROQ_API_KEY) {
-      try {
-        const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${process.env.GROQ_API_KEY}`,
-            'Content-Type': 'application/json'
-          },
-          signal: AbortSignal.timeout(10000),
-          body: JSON.stringify({
-            model: 'openai/gpt-oss-120b',
-            messages: [{ role: 'user', content: commentPrompt }],
-            response_format: { type: 'json_object' },
-            temperature: 0.7
-          })
-        });
-        if (groqRes.ok) {
-          const gData = await groqRes.json();
-          resultJson = JSON.parse(gData.choices?.[0]?.message?.content || '{}');
-        }
-      } catch (ge) {}
-    }
-
-    if (!resultJson && process.env.GEMINI_API_KEY) {
-      const gemRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || 'gemini-2.5-flash'}:generateContent?key=${process.env.GEMINI_API_KEY}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: commentPrompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.7 }
-        })
-      });
-      if (gemRes.ok) {
-        const gmData = await gemRes.json();
-        const text = gmData.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) resultJson = JSON.parse(text);
-      }
-    }
+    const { callSmartJson } = require('./llmPool');
+    const llmRes = await callSmartJson(commentPrompt, { temperature: 0.7, timeoutMs: 10000 });
+    const resultJson = llmRes ? llmRes.data : null;
 
     if (!resultJson || (!resultJson.opsi_1 && !resultJson.opsi_2)) {
       return ctx.reply('❌ Gagal menyusun komentar otomatis saat ini. Coba lagi sebentar.');

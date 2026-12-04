@@ -3,10 +3,7 @@ const { generateStory, TOPICS } = require('./aiStory');
 const { buildCognitiveTuningContext, getAdaptivePriorityTopics } = require('./growthEngine');
 const { getActiveViralWaves, scanThreadsViralTrends } = require('./socialRadar');
 const { consultZuraForStory } = require('./zuraGatekeeper');
-
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const { callSmartJson } = require('./llmPool');
 
 // Mutex lock agar proses pengisian stok tidak tumpang tindih
 let isReplenishing = false;
@@ -252,134 +249,26 @@ Berikan output HANYA berupa JSON valid persis seperti format ini:
 Syarat Lolos (approved = true): total_score >= 7.0 dan human_tone >= 6.5. Berikan kebebasan berekspresi penuh bagi suara manusia yang berani, jujur, dan emosional.
 `;
 
-  // 1. Coba QC via Groq (Primary QC LPU ultra-fast)
-  if (GROQ_API_KEY) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${GROQ_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        signal: AbortSignal.timeout(8000),
-        body: JSON.stringify({
-          model: 'openai/gpt-oss-120b',
-          messages: [{ role: 'user', content: evaluationPrompt }],
-          response_format: { type: 'json_object' },
-          temperature: 0.3
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const content = data.choices?.[0]?.message?.content;
-        if (content) {
-          const parsed = JSON.parse(content);
-          return {
-            provider: 'Groq (gpt-oss-120b)',
-            approved: Boolean(parsed.approved && Number(parsed.total_score) >= 7.0 && Number(parsed.scores?.human_tone ?? 7) >= 6.5),
-            total_score: Number(parsed.total_score) || 8.0,
-            scores: parsed.scores || {},
-            curator_note: parsed.curator_note || 'Lolos kurasi standar editorial.'
-          };
-        }
-      }
-    } catch (e) {
-      console.warn('[EditorialBoard] Groq QC error, mencoba fallback:', e.message);
-    }
+  const res = await callSmartJson(evaluationPrompt, { temperature: 0.3, timeoutMs: 12000 });
+  if (res && res.data) {
+    const parsed = res.data;
+    return {
+      provider: res.provider,
+      approved: Boolean(parsed.approved && Number(parsed.total_score) >= 7.0 && Number(parsed.scores?.human_tone ?? 7) >= 6.5),
+      total_score: Number(parsed.total_score) || 8.0,
+      scores: parsed.scores || {},
+      curator_note: parsed.curator_note || 'Lolos kurasi standar editorial.'
+    };
   }
 
-  // 2. Fallback QC via OpenRouter (Emergency QC)
-  if (OPENROUTER_API_KEY) {
-    try {
-      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-          'Content-Type': 'application/json'
-        },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          model: 'openrouter/free',
-          messages: [{ role: 'user', content: evaluationPrompt + '\n\nBalas HANYA string JSON tanpa markdown.' }],
-          temperature: 0.3
-        })
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const content = data.choices?.[0]?.message?.content;
-        if (content) {
-          const clean = content.replace(/```json/g, '').replace(/```/g, '').trim();
-          const parsed = JSON.parse(clean);
-          return {
-            provider: 'OpenRouter (free)',
-            approved: Boolean(parsed.approved && Number(parsed.total_score) >= 7.0 && Number(parsed.scores?.human_tone ?? 7) >= 6.5),
-            total_score: Number(parsed.total_score) || 8.0,
-            scores: parsed.scores || {},
-            curator_note: parsed.curator_note || 'Lolos kurasi standar editorial.'
-          };
-        }
-      }
-    } catch (e) {
-      console.warn('[EditorialBoard] OpenRouter QC error:', e.message);
-    }
-  }
-
-  // 3. Fallback QC via Gemini Flash (Cadangan handal jika Groq & OpenRouter limit)
-  if (GEMINI_API_KEY) {
-    try {
-      const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`;
-      const geminiRes = await fetch(url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': GEMINI_API_KEY
-        },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: evaluationPrompt }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            temperature: 0.2
-          }
-        })
-      });
-      if (geminiRes.ok) {
-        const gemData = await geminiRes.json();
-        const parts = gemData.candidates?.[0]?.content?.parts || [];
-        const gemText = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim();
-        if (gemText) {
-          const clean = gemText.replace(/```json/gi, '').replace(/```/g, '').trim();
-          const parsed = JSON.parse(clean);
-          return {
-            provider: `Gemini (${geminiModel} QC)`,
-            approved: Boolean(parsed.approved && Number(parsed.total_score) >= 7.0 && Number(parsed.scores?.human_tone ?? 7) >= 6.5),
-            total_score: Number(parsed.total_score) || 8.0,
-            scores: parsed.scores || {},
-            curator_note: parsed.curator_note || 'Lolos kurasi standar editorial.'
-          };
-        }
-      }
-    } catch (e) {
-      console.warn('[EditorialBoard] Gemini QC error:', e.message);
-    }
-  }
-
-  // 3. Fallback Heuristik Lokal jika semua API QC sibuk (Sanity Check)
-  console.log('[EditorialBoard] Menjalankan Fallback Heuristik Lokal...');
-  const hasBasiOpener = /^(halo|hai|kenalin|selamat pagi|siang|malam)/i.test(hookSlide.trim());
-  const hasDebateQuestion = endingSlide.includes('?') || endingSlide.includes('gimana') || endingSlide.includes('kalian');
-  const allSlidesLengthOk = slides.every(s => s.length >= 50 && s.length <= 485);
-
-  const localScore = (!hasBasiOpener ? 3.0 : 1.0) + (hasDebateQuestion ? 3.0 : 1.5) + (allSlidesLengthOk ? 2.5 : 1.5);
+  // Fallback Heuristik Lokal: fail-closed (tidak auto-approve jika semua LLM QC gagal)
+  console.warn('[EditorialBoard] Semua LLM QC gagal; menunda approval (fail-closed).');
   return {
-    provider: 'Local Heuristics',
-    approved: localScore >= 7.0,
-    total_score: localScore,
-    scores: { hook: !hasBasiOpener ? 8.5 : 5.0, debate: hasDebateQuestion ? 8.5 : 6.0 },
-    curator_note: 'Lolos uji sanitasi struktur cerita otomatis.'
+    provider: 'Local Heuristics (Fail-Closed)',
+    approved: false,
+    total_score: 0,
+    scores: {},
+    curator_note: 'Ditunda: semua AI QC sedang sibuk, tidak auto-approve tanpa kurasi.'
   };
 }
 

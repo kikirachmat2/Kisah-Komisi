@@ -3,93 +3,11 @@ require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const db = require('./database');
 const { scanThreadsViralTrends } = require('./socialRadar');
 const { generateContextualAd, appendSubId, getAutoTopicTag } = require('./aiStory');
-
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+const { callFastText } = require('./llmPool');
 
 async function callLifeAiJson(prompt) {
-  const gemKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
-  if (gemKey) {
-    try {
-      const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': gemKey
-        },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { responseMimeType: 'application/json', temperature: 0.75 }
-        })
-      });
-      if (res.ok) {
-        const d = await res.json();
-        const parts = d.candidates?.[0]?.content?.parts || [];
-        const txt = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim();
-        if (txt) return txt;
-      } else {
-        console.warn(`[LifeEngine] Gemini HTTP ${res.status}`);
-      }
-    } catch (e) {
-      console.warn('[LifeEngine] Gemini error:', e.message);
-    }
-  }
-
-  const groqKey = process.env.GROQ_API_KEY || GROQ_API_KEY;
-  if (groqKey) {
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${groqKey}`, 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          model: 'openai/gpt-oss-120b',
-          messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON persis sesuai format.' }],
-          response_format: { type: 'json_object' },
-          temperature: 0.7
-        })
-      });
-      if (res.ok) {
-        const d = await res.json();
-        const txt = d.choices?.[0]?.message?.content;
-        if (txt) return txt;
-      } else {
-        console.warn(`[LifeEngine] Groq HTTP ${res.status}`);
-      }
-    } catch (e) {
-      console.warn('[LifeEngine] Groq error:', e.message);
-    }
-  }
-
-  const orKey = process.env.OPENROUTER_API_KEY || OPENROUTER_API_KEY;
-  if (orKey) {
-    try {
-      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${orKey}`, 'Content-Type': 'application/json' },
-        signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({
-          model: 'openrouter/free',
-          messages: [{ role: 'user', content: prompt + '\n\nKeluarkan HANYA JSON murni.' }],
-          temperature: 0.7
-        })
-      });
-      if (res.ok) {
-        const d = await res.json();
-        const txt = d.choices?.[0]?.message?.content;
-        if (txt) return txt;
-      } else {
-        console.warn(`[LifeEngine] OpenRouter HTTP ${res.status}`);
-      }
-    } catch (e) {
-      console.warn('[LifeEngine] OpenRouter error:', e.message);
-    }
-  }
-
-  return null;
+  const res = await callFastText(prompt, { jsonMode: true, temperature: 0.75, timeoutMs: 20000 });
+  return res ? res.text : null;
 }
 
 /**

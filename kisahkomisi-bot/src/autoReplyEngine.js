@@ -279,120 +279,14 @@ PANDUAN MUTLAK SUPAYA 100% PERSIS GAYA ASLI KIKI:
 4. Output HANYA kalimat balasan langsung tanpa tanda kutip. Huruf kecil santai.
 `;
 
-  // 1. Coba Gemini multi-key rotation (x-goog-api-key header + filter thought parts)
-  const geminiKeys = getGeminiApiKeys();
-  const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-  for (let idx = 0; idx < geminiKeys.length; idx++) {
-    const keyBucket = `gemini:${idx}`;
-    if (isReplyProviderOnCooldown(keyBucket)) continue;
-    try {
-      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': geminiKeys[idx]
-        },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: {
-            maxOutputTokens: 400,
-            temperature: 0.7,
-          }
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const parts = data.candidates?.[0]?.content?.parts || [];
-        const text = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim();
-        const reply = sanitizeReply(text);
-        if (reply && reply.length >= 10 && reply.split(/\s+/).length >= 3) {
-          return reply;
-        }
-        tripReplyProviderCooldown(keyBucket, 500);
-      } else {
-        console.warn(`[AutoReply] Gemini key#${idx + 1} HTTP ${res.status}`);
-        tripReplyProviderCooldown(keyBucket, res.status);
-      }
-    } catch (e) {
-      console.warn(`[AutoReply] Gemini key#${idx + 1} rate limit/error, mencoba key/provider berikutnya...`);
-      tripReplyProviderCooldown(keyBucket, 500);
+  const { callFastText } = require('./llmPool');
+  const aiRes = await callFastText(prompt, { temperature: 0.7, maxTokens: 300, timeoutMs: 10000 });
+  if (aiRes && aiRes.text) {
+    const reply = sanitizeReply(aiRes.text);
+    if (reply && reply.length >= 10 && reply.split(/\s+/).length >= 3) {
+      return reply;
     }
   }
-
-  // 2. Fallback ke Groq multi-key rotation (qwen3 non-thinking + cooldown)
-  const groqKeys = getGroqApiKeys();
-  for (let idx = 0; idx < groqKeys.length; idx++) {
-    const keyBucket = `groq:${idx}`;
-    if (isReplyProviderOnCooldown(keyBucket)) continue;
-    try {
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${groqKeys[idx]}`
-        },
-        signal: AbortSignal.timeout(10000),
-        body: JSON.stringify({
-          model: 'qwen/qwen3.8-27b',
-          messages: [{ role: 'user', content: prompt }],
-          reasoning_effort: 'none',
-          max_tokens: 250,
-          temperature: 0.7
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.choices?.[0]?.message?.content?.trim();
-        const reply = sanitizeReply(text);
-        if (reply && reply.length >= 10 && reply.split(/\s+/).length >= 3) {
-          return reply;
-        }
-        tripReplyProviderCooldown(keyBucket, 500);
-      } else {
-        console.warn(`[AutoReply] Groq key#${idx + 1} HTTP ${res.status}`);
-        tripReplyProviderCooldown(keyBucket, res.status);
-      }
-    } catch (e) {
-      console.warn(`[AutoReply] Groq key#${idx + 1} fallback error:`, e.message);
-      tripReplyProviderCooldown(keyBucket, 500);
-    }
-  }
-
-  // 3. Fallback ke OpenRouter (Free tier)
-  if (OPENROUTER_API_KEY && !isReplyProviderOnCooldown('openrouter')) {
-    try {
-      const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${OPENROUTER_API_KEY}`
-        },
-        signal: AbortSignal.timeout(12000),
-        body: JSON.stringify({
-          model: 'openrouter/free',
-          messages: [{ role: 'user', content: prompt }],
-          max_tokens: 250,
-          temperature: 0.7
-        })
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.choices?.[0]?.message?.content?.trim();
-        const reply = sanitizeReply(text);
-        if (reply && reply.length >= 10 && reply.split(/\s+/).length >= 3) {
-          return reply;
-        }
-      } else {
-        console.warn(`[AutoReply] OpenRouter HTTP ${res.status}`);
-        tripReplyProviderCooldown('openrouter', res.status);
-      }
-    } catch (e) {
-      console.warn('[AutoReply] OpenRouter fallback error:', e.message);
-      tripReplyProviderCooldown('openrouter', 500);
-    }
-  }
-
   return null;
 }
 
