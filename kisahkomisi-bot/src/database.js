@@ -609,9 +609,13 @@ module.exports = {
         return { p, score };
       }).filter(x => x.score >= 6);
 
-      if (scored.length === 0) return null;
-      scored.sort((a, b) => (b.score - a.score) || sortFn(a.p, b.p));
-      prod = scored[0].p;
+      if (scored.length === 0) {
+        allActive.sort(sortFn);
+        prod = allActive[0];
+      } else {
+        scored.sort((a, b) => (b.score - a.score) || sortFn(a.p, b.p));
+        prod = scored[0].p;
+      }
     } else {
       allActive.sort(sortFn);
       prod = allActive[0];
@@ -801,7 +805,7 @@ module.exports = {
 
   getAllPublishedStoriesWithMediaId: () => {
     return db.prepare(`
-      SELECT id, title, topic, product_name, threads_media_id, published_at
+      SELECT id, title, topic, format_type, product_name, threads_media_id, published_at
       FROM stories 
       WHERE status = 'published' AND threads_media_id IS NOT NULL
       ORDER BY id DESC
@@ -810,7 +814,7 @@ module.exports = {
 
   getRecentPublishedStories: (limit = 25) => {
     return db.prepare(`
-      SELECT id, title, topic, product_name, threads_media_id, published_at
+      SELECT id, title, topic, format_type, product_name, threads_media_id, published_at
       FROM stories 
       WHERE status = 'published' AND threads_media_id IS NOT NULL
       ORDER BY id DESC

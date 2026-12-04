@@ -80,6 +80,7 @@ async function trackAllInsights() {
 
   // 2. Ambil & Simpan Post Insights untuk 25 cerita terbaru yang sudah tayang (feedback Zura dieksekusi sekuensial agar anti-OOM)
   const publishedStories = db.getRecentPublishedStories ? db.getRecentPublishedStories(25) : db.getAllPublishedStoriesWithMediaId();
+  let feedbackSent = false;
   for (const story of publishedStories) {
     try {
       const rawPost = await getMediaInsights(story.threads_media_id, token);
@@ -102,20 +103,22 @@ async function trackAllInsights() {
       db.upsertStoryInsight(story.id, story.threads_media_id, postMetrics);
       results.postsTracked++;
 
-      if (postMetrics.views > 0 || postMetrics.likes > 0) {
+      if (!feedbackSent && (postMetrics.views > 0 || postMetrics.likes > 0)) {
+        feedbackSent = true;
         await reportStoryOutcome({
           storyId: story.id,
           title: story.title,
           views: postMetrics.views,
           likes: postMetrics.likes,
           replies: postMetrics.replies,
-          formatType: story.format_type || 'story'
+          formatType: story.format_type || 'wave_native'
         });
       }
     } catch (err) {
-      if (err.message && (/\[190\]|Session has expired|Error validating access token/i.test(err.message))) {
-        console.error('[GrowthEngine] 🚨 Meta Access Token expired saat tracking post insights:', err.message);
-        results.errors.push(`Token expired: ${err.message}`);
+      const msg = String(err?.message || err || '');
+      results.errors.push(`story#${story.id}: ${msg.slice(0, 120)}`);
+      if (/\[190\]|Session has expired|Error validating access token/i.test(msg)) {
+        console.error('[GrowthEngine] 🚨 Meta Access Token expired saat tracking post insights:', msg);
         break;
       }
     }
