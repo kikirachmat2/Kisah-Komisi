@@ -329,7 +329,7 @@ Syarat Lolos (approved = true): total_score >= 7.0 dan human_tone >= 6.5. Berika
   // 3. Fallback QC via Gemini Flash (Cadangan handal jika Groq & OpenRouter limit)
   if (GEMINI_API_KEY) {
     try {
-      const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+      const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
       const url = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`;
       const geminiRes = await fetch(url, {
         method: 'POST',
@@ -504,6 +504,14 @@ async function produceCuratedStory(options = null) {
       console.log('[EditorialBoard] Semua live waves sudah terpakai/kosong; memicu refresh live Threads scraping...');
       const refreshed = await scanThreadsViralTrends(true);
       freshWaves = filterFreshWaves(refreshed);
+    }
+
+    if (freshWaves.length === 0) {
+      const { _fetchGoogleTrendsIdWaves, normalizeValidatedWave } = require('./socialRadar');
+      if (typeof _fetchGoogleTrendsIdWaves === 'function') {
+        const gtRaw = await _fetchGoogleTrendsIdWaves();
+        freshWaves = gtRaw.map(normalizeValidatedWave).filter(Boolean);
+      }
     }
 
     if (freshWaves.length === 0) {

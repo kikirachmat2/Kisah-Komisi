@@ -671,7 +671,7 @@ Keluarkan HANYA JSON:
 `;
   }
 
-  const models = [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+  const models = [process.env.GEMINI_MODEL || 'gemini-2.5-flash', 'gemini-2.5-flash'];
   let data = null;
 
   if (apiKey) {
@@ -925,7 +925,7 @@ Keluarkan HANYA JSON:
   // 1. Coba Gemini
   const apiKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
   if (apiKey) {
-    const models = [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+    const models = [process.env.GEMINI_MODEL || 'gemini-2.5-flash', 'gemini-2.5-flash'];
     for (const m of models) {
       try {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`;

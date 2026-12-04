@@ -254,7 +254,7 @@ function getGroqApiKeys() {
  */
 async function callAiWithFallback(prompt, temperature = 0.7) {
   const geminiKeys = getGeminiApiKeys();
-  const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   for (let idx = 0; idx < geminiKeys.length; idx++) {
     const keyBucket = `gemini:${idx}`;
     if (isMixerProviderOnCooldown(keyBucket)) continue;
@@ -1199,7 +1199,7 @@ Balas HANYA JSON VALID tanpa teks lain:
     title: String(parsed?.title || viralWave.title || 'Obrolan Hangat Hari Ini').replace(/[*_~`#]/g, '').trim().slice(0, 80),
     topic: sourceSnippet.slice(0, 220),
     format_type: FORMAT_TYPES.WAVE_NATIVE,
-    topic_tag: 'live_wave',
+    topic_tag: (typeof require('./socialRadar').mapIndonesianTopicTag === 'function') ? require('./socialRadar').mapIndonesianTopicTag(parsed.slides[0]) : 'curhat',
     observed_format: observedFormat,
     wave_id: viralWave.wave_id || null,
     wave_snippet: sourceSnippet,

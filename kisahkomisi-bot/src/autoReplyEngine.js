@@ -281,7 +281,7 @@ PANDUAN MUTLAK SUPAYA 100% PERSIS GAYA ASLI KIKI:
 
   // 1. Coba Gemini multi-key rotation (x-goog-api-key header + filter thought parts)
   const geminiKeys = getGeminiApiKeys();
-  const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+  const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   for (let idx = 0; idx < geminiKeys.length; idx++) {
     const keyBucket = `gemini:${idx}`;
     if (isReplyProviderOnCooldown(keyBucket)) continue;

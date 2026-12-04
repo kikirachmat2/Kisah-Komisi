@@ -12,7 +12,7 @@ async function callLifeAiJson(prompt) {
   const gemKey = process.env.GEMINI_API_KEY || GEMINI_API_KEY;
   if (gemKey) {
     try {
-      const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+      const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
       const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
         method: 'POST',
         headers: {

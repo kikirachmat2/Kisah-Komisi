@@ -352,7 +352,7 @@ Keluarkan HANYA JSON valid persis sesuai struktur ini:
   // 2. Fallback ke Gemini
   if (!strategyData && GEMINI_API_KEY) {
     try {
-      const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+      const geminiModel = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
       const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
         method: 'POST',
         headers: {
