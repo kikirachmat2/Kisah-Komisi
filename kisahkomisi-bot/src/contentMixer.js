@@ -1199,7 +1199,7 @@ Balas HANYA JSON VALID tanpa teks lain:
     title: String(parsed?.title || viralWave.title || 'Obrolan Hangat Hari Ini').replace(/[*_~`#]/g, '').trim().slice(0, 80),
     topic: sourceSnippet.slice(0, 220),
     format_type: FORMAT_TYPES.WAVE_NATIVE,
-    topic_tag: (typeof require('./socialRadar').mapIndonesianTopicTag === 'function') ? require('./socialRadar').mapIndonesianTopicTag(parsed.slides[0]) : 'curhat',
+    topic_tag: (typeof require('./socialRadar').mapIndonesianTopicTag === 'function') ? require('./socialRadar').mapIndonesianTopicTag(slide) : 'curhat',
     observed_format: observedFormat,
     wave_id: viralWave.wave_id || null,
     wave_snippet: sourceSnippet,

@@ -106,24 +106,6 @@ function normalizeValidatedWave(w = {}) {
   const replies = Number(w.replies || 0);
   const estViews = Number(w.actual_views || w.estimated_views || (likes * 35 + replies * 120));
 
-function mapIndonesianTopicTag(text = '') {
-  const s = String(text || '').toLowerCase();
-  if (/\b(gaji|uang|nabung|cicilan|utang|boncos|finansial|investasi|rupiah|umr)\b/.test(s)) return 'finansial';
-  if (/\b(kantor|hrd|resign|lembur|bos|meeting|wfh|karir|kerja|magang|interview)\b/.test(s)) return 'duniakerja';
-  if (/\b(kos|kost|anakkos|kontrakan|listrik|galon|mie|hemat|tanggal tua)\b/.test(s)) return 'anakkos';
-  if (/\b(skincare|sunscreen|serum|jerawat|wajah|kulit|parfum|makeup)\b/.test(s)) return 'skincare';
-  return 'curhat';
-}
-
-function mapIndonesianTopicTag(text = '') {
-  const s = String(text || '').toLowerCase();
-  if (/\b(gaji|uang|nabung|cicilan|utang|boncos|finansial|investasi|rupiah|umr)\b/.test(s)) return 'finansial';
-  if (/\b(kantor|hrd|resign|lembur|bos|meeting|wfh|karir|kerja|magang|interview)\b/.test(s)) return 'duniakerja';
-  if (/\b(kos|kost|anakkos|kontrakan|listrik|galon|mie|hemat|tanggal tua)\b/.test(s)) return 'anakkos';
-  if (/\b(skincare|sunscreen|serum|jerawat|wajah|kulit|parfum|makeup)\b/.test(s)) return 'skincare';
-  return 'curhat';
-}
-
   return {
     wave_id: waveId,
     title: sourceSnippet.split(/\s+/).slice(0, 6).join(' '),
