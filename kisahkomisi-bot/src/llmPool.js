@@ -77,6 +77,7 @@ async function _callGeminiRR(prompt, opts = {}) {
     const bucket = `gemini:${idx}`;
     if (isOnCooldown(bucket)) continue;
     for (const model of models) {
+      if (isOnCooldown(`model:${model}`) || isOnCooldown(`${bucket}:${model}`)) continue;
       if (isOnCooldown(`model:${model}`)) continue;
       try {
         const genCfg = { maxOutputTokens: maxTokens, temperature: temp };
@@ -121,6 +122,7 @@ async function _callGroqRR(prompt, opts = {}) {
     const bucket = `groq:${idx}`;
     if (isOnCooldown(bucket)) continue;
     for (const model of models) {
+      if (isOnCooldown(`model:${model}`) || isOnCooldown(`${bucket}:${model}`)) continue;
       try {
         const body = { model, messages: [{ role: 'user', content: prompt }], temperature: temp };
         if (jsonMode) body.response_format = { type: 'json_object' };
@@ -138,7 +140,9 @@ async function _callGroqRR(prompt, opts = {}) {
           tripCooldown(bucket, 500);
         } else if (res.status === 404) {
           tripCooldown(`model:${model}`, 404);
-        } else if (res.status === 401 || res.status === 402 || res.status === 403 || res.status === 429) {
+        } else if (res.status === 429) {
+          tripCooldown(`${bucket}:${model}`, 429);
+        } else if (res.status === 401 || res.status === 402 || res.status === 403) {
           tripCooldown(bucket, res.status);
           break;
         } else {
@@ -196,9 +200,16 @@ async function callFastText(prompt, opts = {}) {
 async function callSmartJson(prompt, opts = {}) {
   const res = await callSmartText(prompt, { ...opts, jsonMode: true });
   if (!res || !res.text) return null;
+  const cleaned = stripThinkAndFences(res.text);
   try {
-    return { data: JSON.parse(stripThinkAndFences(res.text)), provider: res.provider };
+    return { data: JSON.parse(cleaned), provider: res.provider };
   } catch (_) {
+    const m = cleaned.match(/\{[\s\S]*\}/);
+    if (m) {
+      try {
+        return { data: JSON.parse(m[0]), provider: res.provider };
+      } catch (_2) {}
+    }
     return null;
   }
 }
