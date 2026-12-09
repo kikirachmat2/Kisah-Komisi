@@ -2,7 +2,10 @@ const Database = require('better-sqlite3');
 const path = require('path');
 const fs = require('fs');
 
-const dbPath = process.env.DB_PATH || path.join(__dirname, '../data/kisahkomisi.db');
+const rawDbPath = process.env.DB_PATH;
+const dbPath = rawDbPath
+  ? (path.isAbsolute(rawDbPath) ? rawDbPath : path.resolve(__dirname, '..', rawDbPath))
+  : path.join(__dirname, '../data/kisahkomisi.db');
 const dbDir = path.dirname(dbPath);
 
 if (!fs.existsSync(dbDir)) {
@@ -108,6 +111,15 @@ function initSchema() {
       reply_media_id TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS auto_reply_skipped (
+      comment_id TEXT PRIMARY KEY,
+      threads_media_id TEXT,
+      author_username TEXT,
+      reason TEXT,
+      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE INDEX IF NOT EXISTS idx_kk_ar_user_ts ON auto_replies(LOWER(author_username), created_at);
 
     CREATE TABLE IF NOT EXISTS hot_takes (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -967,6 +979,46 @@ module.exports = {
       LIMIT 1
     `).get(mediaId, username.trim());
     return !!row;
+  },
+
+  isCommentSkipped: (commentId) => {
+    if (!commentId) return false;
+    const row = db.prepare('SELECT 1 FROM auto_reply_skipped WHERE comment_id = ?').get(commentId);
+    return !!row;
+  },
+
+  logSkippedComment: ({ commentId, threadsMediaId = '', authorUsername = '', reason = 'skipped' }) => {
+    if (!commentId) return;
+    db.prepare(`
+      INSERT OR IGNORE INTO auto_reply_skipped (comment_id, threads_media_id, author_username, reason)
+      VALUES (?, ?, ?, ?)
+    `).run(commentId, threadsMediaId, authorUsername, reason);
+  },
+
+  hasRepliedToUserRecently: (username, hours = 72) => {
+    if (!username) return false;
+    const row = db.prepare(`
+      SELECT 1 FROM auto_replies
+      WHERE LOWER(author_username) = LOWER(?)
+        AND datetime(created_at) >= datetime('now', '-' || ? || ' hours')
+      LIMIT 1
+    `).get(username.trim(), hours);
+    return !!row;
+  },
+
+  getLastAutoReplyTimestamp: () => {
+    const row = db.prepare('SELECT created_at FROM auto_replies ORDER BY id DESC LIMIT 1').get();
+    if (!row || !row.created_at) return 0;
+    const ms = new Date(String(row.created_at).includes('T') ? row.created_at : `${row.created_at}Z`).getTime();
+    return Number.isNaN(ms) ? 0 : ms;
+  },
+
+  getRecentAutoReplies: (limit = 12) => {
+    return db.prepare(`
+      SELECT reply_text FROM auto_replies
+      WHERE reply_text IS NOT NULL AND trim(reply_text) != ''
+      ORDER BY id DESC LIMIT ?
+    `).all(limit).map(r => r.reply_text);
   },
 
   // Thread Bumper Helpers

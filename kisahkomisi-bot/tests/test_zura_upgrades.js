@@ -42,7 +42,8 @@ async function runZuraUpgradeTests() {
   assert(!adCopy.includes('selingan dikit'), 'Must NOT contain "selingan dikit"');
   assert(!adCopy.includes('selingan bentar'), 'Must NOT contain "selingan bentar"');
   assert(!adCopy.includes('btw kemarin gue checkout'), 'Must NOT contain "btw kemarin gue checkout"');
-  assert(adCopy.includes('https://s.shopee.co.id/test'), 'Must contain affiliate URL');
+  assert(!adCopy.includes('s.shopee.co.id'), 'Must NOT contain raw Shopee link');
+  assert(adCopy.includes(process.env.WEB_CATALOG_URL || 'jualan-gue.vercel.app'), 'Must contain web catalog URL');
   console.log('  ✓ Zero hard-selling verified; 100% contextual problem-solver copy\n');
 
   // Test 4: Thread Bumper Organik

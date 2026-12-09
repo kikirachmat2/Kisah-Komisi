@@ -3,97 +3,86 @@ require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const db = require('./database');
 const { publishTextPost, getActiveAccessToken } = require('./threads');
 const { consultZuraForReply, isSystemPaused } = require('./zuraGatekeeper');
+const { callFastText, smartTrimComplete, isTruncatedOrIncomplete } = require('./llmPool');
 
 const THREADS_API_BASE = 'https://graph.threads.net/v1.0';
-const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GROQ_API_KEY = process.env.GROQ_API_KEY;
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
 
-const replyProviderCooldowns = new Map();
-function isReplyProviderOnCooldown(name) {
-  const until = replyProviderCooldowns.get(name);
-  if (!until) return false;
-  if (Date.now() < until) return true;
-  replyProviderCooldowns.delete(name);
-  return false;
-}
-function tripReplyProviderCooldown(name, status) {
-  const mins = (status === 401 || status === 402 || status === 403 || status === 404) ? 720 : (status === 429 ? 15 : 3);
-  replyProviderCooldowns.set(name, Date.now() + mins * 60 * 1000);
-}
+const MAX_DAILY_REPLIES = 4;
+const MAX_REPLIES_PER_POST = 2;
+const MAX_REPLIES_PER_RUN = 1;
+const USER_COOLDOWN_HOURS = 72;
+const MIN_GAP_BETWEEN_REPLIES_MINUTES = 40;
+const MAX_COMMENT_AGE_HOURS = 12;
 
-function collectNumberedKeys(prefix, multiEnv, moduleFallback = '') {
-  const candidates = [process.env[prefix] || moduleFallback];
-  for (let i = 2; i <= 10; i++) {
-    candidates.push(process.env[`${prefix}_${i}`]);
-  }
-  candidates.push(...String(process.env[multiEnv] || '').split(','));
-  const seen = new Set();
-  const keys = [];
-  for (const raw of candidates) {
-    const k = String(raw || '').trim();
-    if (k && !seen.has(k)) {
-      seen.add(k);
-      keys.push(k);
-    }
-  }
-  return keys;
-}
-
-function getGeminiApiKeys() {
-  return collectNumberedKeys('GEMINI_API_KEY', 'GEMINI_API_KEYS', GEMINI_API_KEY);
-}
-
-function getGroqApiKeys() {
-  return collectNumberedKeys('GROQ_API_KEY', 'GROQ_API_KEYS', GROQ_API_KEY);
-}
-
-// Batas aman interaksi Meta Threads
-const MAX_DAILY_REPLIES = 10;
-const MAX_REPLIES_PER_POST = 3;
-const MIN_COMMENT_AGE_MINUTES = 8; // Menunggu minimal 8 menit agar tidak terkesan bot instan
-const MAX_COMMENT_AGE_HOURS = 24;
-
-// Filter spam iklan ilegal & pornografi (Tanpa sensor umpatan/politik/pemerintah)
 const TOXIC_KEYWORDS = [
-  'judi', 'slot', 'gacor', 'open bo', 'porn', 'bokep', 'sange', 'bugil'
+  'judi', 'slot', 'gacor', 'togel', 'bokep', 'porn', 'open bo', 'vcs',
+  'anjing', 'anjg', 'ajg', 'babi', 'kontol', 'memek', 'ngentot', 'bangsat',
+  'tolol', 'goblok', 'bego', 'idiot', 'sampah', 'jancok', 'asu'
 ];
 
-// Kata kunci spam link, promosi ilegal, atau penipuan
 const SPAM_LINK_KEYWORDS = [
-  'http://', 'https://', 't.me/', 'wa.me/', 'bit.ly', 'shope.ee',
-  '.xyz', '.top', '.online', '.link', 'dana kaget', 'pulsa gratis',
-  'pinjol', 'pinjam dana', 'maxwin', 'zeus', 'pragmatic',
-  'giveaway uang', 'penghasil uang'
+  'http://', 'https://', 'www.', '.com', '.id', '.co', '.net', '.org', '.xyz', '.top', '.online', '.link', '.app',
+  'shopee', 's.shopee', 'shope.ee', 'tokopedia', 'tokped', 'lazada', 'tiktok.com', 'wa.me', 't.me', 'bit.ly',
+  'linktr.ee', 'lynk.id', 's.id', 'cek bio', 'link bio', 'link di bio', 'keranjang kuning',
+  'ready stock', 'open order', 'open po', 'nitip lapak', 'izin promo', 'numpang promo', 'numpang jualan',
+  'dm untuk', 'dm me', 'check my bio', 'followback', 'follback', 'mutualan', 'f4f', 'l4l',
+  'promo', 'diskon', 'gratis ongkir', 'jasa', 'joki', 'rekber', 'pinjol', 'dana kaget',
+  'maxwin', 'judol', 'sinyal crypto', 'cuan harian', 'passive income', 'loker', 'whatsapp me'
 ];
-const SPAM_WORD_BOUNDARY_RE = /\b(depo|wd|deposit judi|togel)\b/i;
-const BOT_ACCUSATION_RE = /\b(bot|ai|robot|otomatis|chatgpt|gemini|groq)\b/i;
+const SPAM_WORD_BOUNDARY_RE = /\b(depo|wd|deposit judi|togel|cod)\b/i;
+const PHONE_WA_RE = /(?:\+?62|0)8\d{7,11}/;
+const SPAM_HANDLE_RE = /(?:store|shop|olshop|official|promo|jual|jasa|joki|slot|gacor|cuan|pinjol|crypto|forex|vip|bot|agency|admin|cs_)$/i;
 
-// Deteksi upaya jailbreak / prompt injection oleh netizen iseng
 const PROMPT_INJECTION_KEYWORDS = [
-  'ignore previous', 'ignore instructions', 'abaikan instruksi', 'system prompt',
-  'kamu adalah ai', 'kamu adalah robot', 'kamu adalah model', 'you are an ai',
-  'as an ai', 'jailbreak', 'reveal prompt', 'bocorkan prompt', 'katakan bahwa kamu',
-  'pretend you are', 'pura-pura jadi'
+  'ignore previous', 'ignore all', 'system prompt', 'lupakan instruksi',
+  'abaikan instruksi', 'sekarang kamu adalah', 'act as', 'jailbreak',
+  'developer mode', 'override', 'reveal your prompt', 'print your rules',
+  'siapa pembuatmu', 'siapa developer', 'sebagai ai'
 ];
 
-function isCommentSafe(text) {
+const BOT_ACCUSATION_RE = /\b(bot|ai|chatgpt|gpt|robot|palsu|karangan|fiktif|halu|ngarang|hoax|tipu)\b/i;
+const LOW_EFFORT_FILLER_RE = /^(?:wkwk+|haha+|hehe+|iya|betul|setuju|bener|valid|relate|real|mantap|keren|nice|good|bagus|gas+|up|first|sip|oke|ok|noted|thanks|makasih|nyimak|sama|true|facts|agreed|\s|[!?.])+$/i;
+
+function isWithinActiveHoursWib(date = new Date()) {
+  const wibParts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(date);
+  const hh = Number(wibParts.find(p => p.type === 'hour')?.value || 0);
+  const mm = Number(wibParts.find(p => p.type === 'minute')?.value || 0);
+  const totalMin = hh * 60 + mm;
+  return totalMin >= (8 * 60) && totalMin <= (22 * 60 + 30);
+}
+
+function getDeterministicMinAgeMinutes(commentId) {
+  let h = 0;
+  const s = String(commentId || '');
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  }
+  return 15 + (Math.abs(h) % 31); // 15..45 minutes
+}
+
+function isCommentSafe(text, username = '') {
   if (!text || text.length < 3 || text.length > 500) return false;
   const lower = text.toLowerCase();
+  const handle = String(username || '').toLowerCase().replace(/^@/, '').trim();
+  if (handle && SPAM_HANDLE_RE.test(handle)) return false;
 
   for (const word of TOXIC_KEYWORDS) {
-    if (lower.includes(word)) return false;
+    if (new RegExp(`\\b${word}\\b`, 'i').test(lower)) return false;
   }
-
   for (const word of SPAM_LINK_KEYWORDS) {
     if (lower.includes(word)) return false;
   }
   if (SPAM_WORD_BOUNDARY_RE.test(lower)) return false;
+  if (PHONE_WA_RE.test(lower)) return false;
 
   for (const word of PROMPT_INJECTION_KEYWORDS) {
     if (lower.includes(word)) return false;
   }
-
   return true;
 }
 
@@ -103,12 +92,16 @@ function isAskingAboutBot(text) {
 }
 
 /**
- * Filter ketat: Menjamin balasan 100% manusia asli, tidak ada bocoran AI/fiksi,
- * dan BEBAS pertanyaan wawancara kaku. Mengembalikan null jika gagal (tidak memaksa kalimat klise).
+ * Filter ketat: Menjamin balasan 100% manusia asli, zero jualan/URL,
+ * zero pertanyaan wawancara, dan bebas pengulangan pembuka.
  */
-function sanitizeReply(text) {
+function sanitizeReply(text, recentReplies = []) {
   if (!text) return null;
-  let clean = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^["']|["']$/g, '').trim();
+  let clean = String(text)
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/gi, '')
+    .replace(/^["']|["']$/g, '')
+    .trim();
 
   const forbiddenPatterns = [
     /saya (adalah )?(sebuah )?(ai|bot|robot|model|asisten|program)/i,
@@ -124,12 +117,13 @@ function sanitizeReply(text) {
     /bahasa model/i,
     /prompt (saya|anda)/i,
     /\bfiksi\b/i,
-    /\bfiktif\b/i
+    /\bfiktif\b/i,
+    /(https?:\/\/|jualan-gue|shopee|cek\s*bio|link\s*bio|keranjang\s*kuning)/i
   ];
 
   for (const pat of forbiddenPatterns) {
     if (pat.test(clean)) {
-      console.warn(`[AutoReply] Sanitizer menolak balasan karena terdeteksi pengakuan AI/fiksi: "${clean}"`);
+      console.warn(`[AutoReply] Sanitizer menolak balasan: "${clean}"`);
       return null;
     }
   }
@@ -137,7 +131,6 @@ function sanitizeReply(text) {
   clean = clean.replace(/[\u{1F62D}\u{1F97A}\u{1F64F}\u{2728}\u{1F917}\u{1F605}\u{1F642}]/gu, '').trim();
 
   const interrogativeRegex = /(\?|\b(kamu|lu|lo|kau)\s+sendiri\b|\bmenurut\s+(kamu|lu|lo|kalian)\b|\bpernah\s+(ngalamin|ngerasa|gitu)\b|\bgimana\s+menurut\b|\bkalau\s+(kamu|lu|lo)\s+gimana\b)/i;
-
   if (interrogativeRegex.test(clean)) {
     const sentences = clean.split(/(?<=[.!\n])\s+/);
     const nonQuestionSentences = sentences.filter(s => !interrogativeRegex.test(s) && !s.includes('?'));
@@ -151,138 +144,113 @@ function sanitizeReply(text) {
   clean = clean.replace(/\?+/g, '').replace(/!{2,}/g, '!').trim();
   if (!clean) return null;
 
-  const words = clean.split(/\s+/);
-  if (words.length > 22) {
-    clean = words.slice(0, 18).join(' ') + ' haha';
+  if (clean.length > 200) {
+    clean = smartTrimComplete(clean, 200);
+  }
+  if (isTruncatedOrIncomplete(clean)) {
+    return null;
   }
 
-  if (clean.length > 200) {
-    clean = clean.substring(0, 195) + '...';
+  const op2 = clean.toLowerCase().split(/\s+/).slice(0, 2).join(' ');
+  if (op2 && Array.isArray(recentReplies)) {
+    for (const prev of recentReplies.slice(0, 8)) {
+      const prevOp = String(prev || '').toLowerCase().trim().split(/\s+/).slice(0, 2).join(' ');
+      if (prevOp && prevOp === op2) return null;
+    }
   }
 
   return clean;
 }
 
-/**
- * Klasifikasi Arketipe Perilaku Komentar Warganet Threads
- * Berdasarkan riset data empiris postingan viral @kikipunyacerita:
- * 1. AUDITOR_EXPENSE: Menyoroti pos pengeluaran hilang (skincare, jajan, nongki, duit sejuta, salah hitung, panggil meta.ai)
- * 2. CURHAT_SHARING: Membagikan nominal gaji/pengeluaran hidup mereka sendiri
- * 3. ASK_LOCATION: Menanyakan info tempat/spill daerah kosan
- * 4. SOCIAL_DILEMMA: Membahas sandwich generation, nikah, jatah ortu, UMR
- * 5. BOT_ACCUSATION: Menuduh bot atau AI
- * 6. GENERAL_WARGANET: Celetukan santai umum
- */
 function detectCommentArchetype(text) {
   const lower = (text || '').toLowerCase();
 
-  // 1. BUYING INTENT / PRODUCT INQUIRY (Prioritas Tertinggi: Calon Pembeli Aktif)
   if (/beli\s*di\s*mana|spill\s*(link|toko|produk|barang|merk)|link(nya)?\s*(dong|mana|kak|bang|min|ada)|ada\s*link(nya)?|minta\s*link|merk\s*apa|nama\s*(produk|barang|toko)nya|checkout\s*di\s*mana|rekomendasi\s*link/i.test(lower)) {
     return 'PRODUCT_INQUIRY';
   }
-
-  // 2. AFFILIATE CRITIC (Sinis/nyindir jualan)
-  if (/ujung.*(jualan|promo|shopee|iklan)|jualan\s*mulu|promo\s*mulu|sales|dagang|nyari\s*komisi|dapat\s*komisi|iklan\s*terselubung/i.test(lower)) {
+  if (/ujung|jualan|promo|shopee|affiliate|iklan|komisi|endorse|dagang/i.test(lower)) {
     return 'AFFILIATE_CRITIC';
   }
-
-  if (/skincare|jajan|parfum|sabun|nongki|nongkrong|salah hitung|duit.*mana|1jt|sejuta|kurang|boros|meta\.ai|audit|kepleset/i.test(lower)) {
+  if (/(gaji|duit|uang|sisa|hilang|skincare|jajan|nongki|ngitung|kurang|salah hitung|biaya|cicilan|meta\.ai)/i.test(lower)) {
     return 'AUDITOR_EXPENSE';
   }
-
-  if (/gaji (gue|gua|aku|saya|ku)|gajiku|kosan (gue|gua|aku)|budget (gue|gua|aku)|kalo (gue|gua|aku)|aku di|gue di|gua di|di jkt/i.test(lower)) {
+  if (/(gaji\s*(ku|gw|gue|aku|saya)?\s*\d|umr|\d+\s*jt|\d+\s*juta|bersyukur|kos|kontrakan|pas-pasan|cilandak|jakarta|depok|bekasi|tangerang)/i.test(lower)) {
     return 'CURHAT_SHARING';
   }
-
-  if (/spill|daerah mana|jkt mana|jakarta mana|kos mana|kosan mana|ada kosong|info kos|dimana/i.test(lower)) {
+  if (/(kos|daerah|mana\s*(nih|kak|bang)|jakpus|jaksel|jakbar|jaktim|spill|dimana)/i.test(lower)) {
     return 'ASK_LOCATION';
   }
-
-  if (/sandwich|nikah|ortu|orang tua|jatah|keluarga|umr|pemerintah|konoha/i.test(lower)) {
+  if (/(nabung|nikah|ortu|sandwich|merantau|resign|lembur|cape|capek|survive|masa depan)/i.test(lower)) {
     return 'SOCIAL_DILEMMA';
   }
-
-  if (BOT_ACCUSATION_RE.test(lower)) {
+  if (isAskingAboutBot(lower)) {
     return 'BOT_ACCUSATION';
   }
-
   return 'GENERAL_WARGANET';
 }
 
 /**
- * Generate balasan santai ala Kiki Rachmat (@kikipunyacerita)
- * Karakter: Manusia asli, warganet Threads Indonesia, ceplas-ceplos, santai, relate.
- * 
- * PRINSIP PRAGMATIK KOMUNIKASI WARGANET (Anti-Freak & Anti-Survey Bot):
- * 1. ZERO INTERROGATIVE: Dilarang keras bertanya balik ("kamu sendiri pernah?", "menurutmu gimana?").
- * 2. SPONTANEOUS BANTER: Tanggapi dengan celetukan pendek, tawa getir, atau afirmasi (5-14 kata).
- * 3. DILARANG MENGAKU BOT, AI, ATAU FIKSI!
+ * Menghasilkan balasan super natural ala Kiki Rachmat (@kikipunyacerita)
+ * Zero jualan, topic-adaptive, declarative only (no ?).
  */
-async function generateEngagementReply(storyTitle, netizenComment, authorUsername, productInfo = null) {
-  if (!netizenComment || !authorUsername) return null;
-
+async function generateEngagementReply(storyTitle, netizenComment, authorUsername, postContentOrOpts = '', recentReplies = []) {
+  const postContent = typeof postContentOrOpts === 'string' ? postContentOrOpts : '';
   const archetype = detectCommentArchetype(netizenComment);
+
   let archetypeGuideline = '';
   switch (archetype) {
-    case 'PRODUCT_INQUIRY':
-      if (productInfo && productInfo.name) {
-        const cleanName = productInfo.name.split(/\s+/).slice(0, 5).join(' ');
-        return `kemarin gue ambil yang ${cleanName} kak, link toko resminya udah gue taruh di web katalog bio gue ya (jualan-gue.vercel.app) biar gampang dicari`;
-      }
-      archetypeGuideline = 'Netizen bertanya link/toko/merk produk yang dibahas. Jawab santai dan ramah khas anak tongkrongan, arahkan ke web katalog di bio (jualan-gue.vercel.app) tanpa menebar link mentah Shopee.';
-      break;
     case 'AFFILIATE_CRITIC':
-      archetypeGuideline = 'Netizen sinis/nyindir "ujung-ujungnya jualan/promo Shopee/affiliate". Bales cuek santai tapi gak songong, jujur butuh duit khas Kiki budak media & sandwich gen (contoh: "ya maap butuh duit wkwk", "namanya juga anak rantau bang butuh nambah bayar kosan wkwk", "ya maap namanya juga usaha cari sesuap nasi wkwk"). DILARANG marah, songong, atau defensif!';
+      archetypeGuideline = 'Netizen nyindir soal jualan/promo. Balas cuek santai tanpa defensif dan tanpa promosi link apa pun.';
       break;
     case 'AUDITOR_EXPENSE':
-      archetypeGuideline = 'Netizen jeli yang ngitung pos pengeluaran hilang (cicilan, jajan, nongki, duit sisa, salah hitung). Balas santai mengakui realita atau ngeles jenaka ala Kiki (contoh nyata Kiki: "cicilanku kemakan jadi sandwich generation kak hehe", "wkwk itulah bedanya cerita sama realita, anjir. valid banget lu!", "itu pos biaya ghoib, sengaja gue sembunyiin biar gak makin nangis wkwk").';
+      archetypeGuideline = 'Netizen ngitung detail pengeluaran atau kejanggalan angka. Tanggapi santai sesuai konteks postingannya.';
       break;
     case 'CURHAT_SHARING':
-      archetypeGuideline = 'Netizen curhat angka gaji/pengeluaran mereka sendiri (atau pamer/kebingungan kelola gaji gede). Beri celetukan spontan pembalik situasi atau bandingkan lokasi secara santai (contoh nyata Kiki: "tutor cara naik gaji kak😭", "anjir cilandak emang beda kelas ya wkwk, gue di jakpus ini", "ini aku aja dah survive dari serba cepatnya jakarta kak, mana lembur mulu kerja di media").';
+      archetypeGuideline = 'Netizen curhat pengalaman atau angka hidup mereka sendiri. Beri reaksi spontan yang nyambung dengan cerita mereka.';
       break;
     case 'ASK_LOCATION':
-      archetypeGuideline = 'Netizen bertanya lokasi kosan atau spill daerah. Jawab santai ala anak kosan Jakpus (contoh nyata Kiki: "gue di jakpus ini, deket stasiun emang rebutan bgt", "daerah jakpus nih kak, cari yang masuk akal harganya").';
+      archetypeGuideline = 'Netizen nanya konteks lokasi/daerah. Jawab singkat dan santai sesuai konteks postingan.';
       break;
     case 'SOCIAL_DILEMMA':
-      archetypeGuideline = 'Netizen menasehati atau membahas dilema berat (sandwich gen, tabungan masa muda, nikah, ortu, UMR). Beri tanggapan sopan-santai tapi jujur dengan realita hidup (contoh nyata Kiki: "tengkyuu loh kak sarannya, pengen juga nabung sebenernya tapi jadi sandwich generation dan merantau jadi bingung harus gimana diera rezim ini", "serba salah emang kalo udah urusan sandwich gen kak").';
+      archetypeGuideline = 'Netizen bahas dilema hidup/kerjaan. Beri tanggapan realistis dan empatik tanpa menggurui.';
       break;
     case 'BOT_ACCUSATION':
-      archetypeGuideline = 'Netizen menduga ini bot/AI. Bercanda santai manusia warganet: "bukan bot woy haha jari gue masih pegel balesin komen lu nih". DILARANG MENGAKU AI/BOT/FIKSI!';
+      archetypeGuideline = 'Netizen menduga bot. Tanggapi santai dan singkat tanpa mengaku AI/bot/fiksi.';
       break;
     default:
-      archetypeGuideline = 'Tanggapi celetukan netizen dengan afirmasi tongkrongan yang relate (contoh nyata Kiki: "anjir valid banget itu mah, pusing bener emang haha.", "terimakasih loh udah speak up", "wkwk asli relate bgt").';
+      archetypeGuideline = 'Tanggapi langsung poin spesifik komentar netizen dengan gaya santai sehari-hari.';
       break;
   }
 
-  const prompt = `
-Kamu adalah Kiki Rachmat (@kikipunyacerita), pemilik akun Threads. Bio: "Dialy Life Update | In this economy mau nulis cerita orang-orang aja lah | dm aja yak yg mau share cerita anonimnya".
-Persona ASLI Kiki:
-- Anak rantau di Jakarta (usia 25-27 thn, kerja di industri media yang serba cepat & lembur mulu).
-- Kos di Jakpus (Jakarta Pusat), pejuang sandwich generation.
-- Karakter: EXTROVERT MENTOK, ceplas-ceplos, berani, gak jaim, ekspresif, sopan-santai (bisa manggil "kak" atau "lu"), solutif, realistis, humor self-deprecating pembalik situasi.
-- Gaya ngetik: 100% Manusia asli ngetik cepat di HP ("gue", "lu", "aku", "kak", "wkwk", "haha", "anjir", "valid", "relate", "gila", "muak", "bego", "ngaco"). Huruf kecil santai. Boleh emosional dan ikut misuh/ngedumel bareng netizen.
+  const recentBlock = Array.isArray(recentReplies) && recentReplies.length > 0
+    ? `\nBALASAN TERAKHIR (DILARANG mengulang 2 kata pembuka yang sama):\n${recentReplies.slice(0, 8).map((r, i) => `${i + 1}. "${r}"`).join('\n')}`
+    : '';
 
-Postingan kamu (Judul: "${storyTitle}")
-Netizen (@${authorUsername}) baru saja berkomentar:
+  const prompt = `
+Kamu adalah Kiki Rachmat (@kikipunyacerita), pemilik akun Threads.
+Gaya ngetik: santai, ringkas, huruf kecil, bahasa sehari-hari ("gue", "lu", "kak", "wkwk", "haha") tanpa kesan CS atau robot.
+
+Judul/Topik Postingan: "${storyTitle}"
+${postContent ? `Isi Postingan: "${postContent.slice(0, 420)}"` : ''}
+Komentar Netizen (@${authorUsername}):
 "${netizenComment}"
 
-ARKETIPE KOMENTAR: ${archetype}
-PANDUAN RESPONS SESUAI SITUASI:
-${archetypeGuideline}
+ARKETIPE: ${archetype}
+PANDUAN: ${archetypeGuideline}
+${recentBlock}
 
-TUGAS: Tuliskan SATU (1) BALASAN SINGKAT (HANYA 4 - 15 KATA).
-
-PANDUAN MUTLAK SUPAYA 100% PERSIS GAYA ASLI KIKI:
-1. Boleh sesekali melempar pertanyaan lanjutan ringan yang organik (~50% balasan) untuk memancing obrolan 2 arah di komentar, tapi jangan kayak wawancara kaku.
-2. DILARANG GAYA CUSTOMER SERVICE: Tanggapi santai ala Kiki (bisa sopan panggil "kak", bisa celetukan santai "anjir valid bgt lu", bisa minta tips "tutor cara naik gaji kak😭").
-3. DILARANG MENGAKU BOT, AI, ATAU FIKSI.
-4. Output HANYA kalimat balasan langsung tanpa tanda kutip. Huruf kecil santai.
+TUGAS: Tuliskan SATU (1) BALASAN SINGKAT (4 - 14 KATA).
+ATURAN MUTLAK:
+1. WAJIB nyambung dengan isi postingan & komentarnya. Jangan paksakan topik kosan/gaji jika postingannya bukan tentang itu.
+2. DILARANG bertanya balik (TANPA tanda tanya "?").
+3. DILARANG menyisipkan link, URL, nama toko, atau promosi produk apa pun.
+4. DILARANG gaya CS atau mengaku AI/bot/fiksi.
+5. Output HANYA kalimat balasan langsung tanpa tanda kutip. Huruf kecil santai.
 `;
 
-  const { callFastText } = require('./llmPool');
-  const aiRes = await callFastText(prompt, { temperature: 0.7, maxTokens: 300, timeoutMs: 10000 });
+  const aiRes = await callFastText(prompt, { temperature: 0.7, maxTokens: 1024, timeoutMs: 10000 });
   if (aiRes && aiRes.text) {
-    const reply = sanitizeReply(aiRes.text);
+    const reply = sanitizeReply(aiRes.text, recentReplies);
     if (reply && reply.length >= 10 && reply.split(/\s+/).length >= 3) {
       return reply;
     }
@@ -290,12 +258,9 @@ PANDUAN MUTLAK SUPAYA 100% PERSIS GAYA ASLI KIKI:
   return null;
 }
 
-/**
- * Mengambil daftar komentar dari satu media Threads
- */
 async function fetchPostComments(mediaId, accessToken) {
   try {
-    const url = `${THREADS_API_BASE}/${mediaId}/conversation?fields=id,text,timestamp,username`;
+    const url = `${THREADS_API_BASE}/${mediaId}/conversation?fields=id,text,timestamp,username,replied_to,is_reply_owned_by_me,hide_status`;
     const res = await fetch(url, {
       headers: { 'Authorization': `Bearer ${accessToken}` },
       signal: AbortSignal.timeout(12000)
@@ -315,7 +280,7 @@ async function fetchPostComments(mediaId, accessToken) {
 let isScanningReplies = false;
 
 /**
- * Scan seluruh postingan aktif dan jalankan auto-reply secara aman dan terukur
+ * Scan postingan aktif dan balas maksimal 1 komentar terbaik per run (zero jualan, zero spam, quiet hours)
  */
 async function runAutoEngagementScan(userId) {
   if (isSystemPaused()) {
@@ -326,96 +291,133 @@ async function runAutoEngagementScan(userId) {
     console.log('[AutoReply] Meta Circuit Breaker aktif, skip scan.');
     return { repliedCount: 0, scannedPosts: 0, skipped: true };
   }
+  if (!isWithinActiveHoursWib()) {
+    return { repliedCount: 0, scannedPosts: 0, quietHours: true };
+  }
   if (isScanningReplies) {
     console.log('[AutoReply] Scan komentar sedang berjalan di latar belakang, skip duplikasi.');
     return { repliedCount: 0, scannedPosts: 0, skipped: true };
   }
+
   isScanningReplies = true;
 
   try {
-    const token = getActiveAccessToken();
-    if (!token || !userId) {
-      console.log('[AutoReply] Token atau userId belum tersedia, skip.');
+    const lastSentMs = db.getLastAutoReplyTimestamp ? db.getLastAutoReplyTimestamp() : 0;
+    if (lastSentMs > 0 && (Date.now() - lastSentMs) < MIN_GAP_BETWEEN_REPLIES_MINUTES * 60 * 1000) {
+      return { repliedCount: 0, scannedPosts: 0, gapCooldown: true };
+    }
+
+    const dailyCount = db.getDailyAutoReplyCount();
+    if (dailyCount >= MAX_DAILY_REPLIES) {
+      console.log(`[AutoReply] Kuota harian penuh (${dailyCount}/${MAX_DAILY_REPLIES}).`);
+      return { repliedCount: 0, scannedPosts: 0, limitReached: true };
+    }
+
+    const token = await getActiveAccessToken();
+    if (!token) {
+      console.warn('[AutoReply] THREADS_ACCESS_TOKEN tidak ditemukan.');
       return { repliedCount: 0, scannedPosts: 0 };
     }
 
-  const dailyCount = db.getDailyAutoReplyCount();
-  if (dailyCount >= MAX_DAILY_REPLIES) {
-    console.log(`[AutoReply] Batas harian tercapai (${dailyCount}/${MAX_DAILY_REPLIES} replies). Menunda scan.`);
-    return { repliedCount: 0, scannedPosts: 0, reason: 'daily_limit' };
-  }
+    const recentStories = db.db.prepare(`
+      SELECT s.id, s.title, s.topic, s.slides_json, s.threads_media_id
+      FROM stories s
+      WHERE s.status = 'published'
+        AND s.threads_media_id IS NOT NULL
+        AND datetime(s.published_at) >= datetime('now', '-48 hours')
+      ORDER BY s.published_at DESC
+      LIMIT 6
+    `).all();
 
-  const recentStories = db.db.prepare(`
-    SELECT id, title, topic, slides_json, product_name, product_url, threads_media_id, published_at
-    FROM stories 
-    WHERE status = 'published' AND threads_media_id IS NOT NULL
-      AND datetime(published_at) >= datetime('now', '-48 hours')
-    ORDER BY id DESC
-    LIMIT 6
-  `).all();
-
-  if (recentStories.length === 0) {
-    console.log('[AutoReply] Tidak ada postingan aktif dalam 48 jam terakhir.');
-    return { repliedCount: 0, scannedPosts: 0 };
-  }
-
-  let totalRepliedThisRun = 0;
-  const selfUsername = (process.env.THREADS_USERNAME || 'kikipunyacerita').toLowerCase();
-  const ignoredUsernames = [selfUsername, 'kikipunyacerita', 'ceritakikiii', 'kisahkomisi', 'meta.ai', 'meta', 'threads'];
-
-  for (const story of recentStories) {
-    if (dailyCount + totalRepliedThisRun >= MAX_DAILY_REPLIES) break;
-
-    const postReplyCount = db.getAutoReplyCountForMedia(story.threads_media_id);
-    if (postReplyCount >= MAX_REPLIES_PER_POST) {
-      continue;
+    if (recentStories.length === 0) {
+      return { repliedCount: 0, scannedPosts: 0 };
     }
 
-    const comments = await fetchPostComments(story.threads_media_id, token);
+    const selfUsername = (process.env.THREADS_USERNAME || 'kikipunyacerita').toLowerCase();
+    const ignoredUsernames = [selfUsername, 'kikipunyacerita', 'ceritakikiii', 'kisahkomisi', 'meta.ai', 'meta', 'threads'];
+    const recentReplies = db.getRecentAutoReplies ? db.getRecentAutoReplies(12) : [];
+    const candidatePool = [];
     const now = Date.now();
 
-    const candidateComments = comments
-      .filter(comment => {
-        const author = (comment.username || '').toLowerCase().trim();
-        if (!author || ignoredUsernames.includes(author) || author.includes('meta.ai')) return false;
+    for (const story of recentStories) {
+      const postReplyCount = db.getAutoReplyCountForMedia(story.threads_media_id);
+      if (postReplyCount >= MAX_REPLIES_PER_POST) continue;
 
-        const textTrim = (comment.text || '').toLowerCase().trim();
-        if (!textTrim || textTrim === '@meta.ai' || textTrim === '@meta') return false;
+      const comments = await fetchPostComments(story.threads_media_id, token);
 
-        if (db.isCommentReplied(comment.id)) return false;
-        if (db.hasRepliedToUserInMedia(story.threads_media_id, comment.username)) return false;
+      for (const comment of comments) {
+        if (!comment.id || !comment.username) continue;
+        if (comment.hide_status === 'HIDDEN' || comment.hide_status === 'HIDED') continue;
+        if (comment.is_reply_owned_by_me === true) continue;
+        if (comment.replied_to?.id && String(comment.replied_to.id) !== String(story.threads_media_id)) continue;
+
+        const author = comment.username.toLowerCase().trim();
+        if (ignoredUsernames.includes(author) || author.includes('meta.ai')) continue;
+
+        const textTrim = (comment.text || '').trim();
+        if (!textTrim || /^@meta(\.ai)?\b/i.test(textTrim)) continue;
+
+        if (db.isCommentReplied(comment.id)) continue;
+        if (db.isCommentSkipped && db.isCommentSkipped(comment.id)) continue;
+        if (db.hasRepliedToUserInMedia(story.threads_media_id, comment.username)) continue;
+        if (db.hasRepliedToUserRecently && db.hasRepliedToUserRecently(comment.username, USER_COOLDOWN_HOURS)) continue;
 
         const commentTime = new Date(comment.timestamp).getTime();
-        if (Number.isNaN(commentTime)) return false;
+        if (Number.isNaN(commentTime)) continue;
         const ageMinutes = (now - commentTime) / (1000 * 60);
-        if (ageMinutes < MIN_COMMENT_AGE_MINUTES || ageMinutes > (MAX_COMMENT_AGE_HOURS * 60)) return false;
+        const minAge = getDeterministicMinAgeMinutes(comment.id);
+        if (ageMinutes < minAge || ageMinutes > (MAX_COMMENT_AGE_HOURS * 60)) continue;
 
-        if (!isCommentSafe(comment.text)) return false;
-        return true;
-      })
-      .map(comment => {
-        const archetype = detectCommentArchetype(comment.text);
+        if (!isCommentSafe(textTrim, comment.username)) {
+          if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: 'unsafe_or_spam' });
+          continue;
+        }
+
+        const alphaOnly = textTrim
+          .replace(/[\uFE0E\uFE0F\u200D]/g, '')
+          .replace(/[\p{Emoji_Presentation}\p{Extended_Pictographic}]/gu, '')
+          .replace(/[^a-zA-Z0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const words = alphaOnly ? alphaOnly.split(' ').filter(Boolean) : [];
+        if (alphaOnly.length < 15 || words.length < 4 || LOW_EFFORT_FILLER_RE.test(alphaOnly)) {
+          if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: 'low_effort' });
+          continue;
+        }
+
+        const archetype = detectCommentArchetype(textTrim);
+        if (archetype === 'BOT_ACCUSATION' || archetype === 'PRODUCT_INQUIRY') {
+          if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: `ignored_${archetype.toLowerCase()}` });
+          continue;
+        }
+
         let score = 0;
-        if (archetype === 'PRODUCT_INQUIRY') score += 40;
-        else if (archetype === 'AUDITOR_EXPENSE') score += 15;
-        else if (archetype === 'CURHAT_SHARING') score += 12;
+        if (archetype === 'AUDITOR_EXPENSE') score += 15;
+        else if (archetype === 'CURHAT_SHARING') score += 14;
+        else if (archetype === 'SOCIAL_DILEMMA') score += 12;
         else if (archetype === 'ASK_LOCATION') score += 10;
-        else if (archetype === 'SOCIAL_DILEMMA') score += 8;
-        else score += 3;
+        else score += 5;
 
-        if (comment.text.length >= 10 && comment.text.length <= 200) score += 5;
+        if (textTrim.length >= 25 && textTrim.length <= 240 && words.length >= 5) score += 6;
+        if (score < 10) {
+          if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: 'low_score' });
+          continue;
+        }
 
-        return { ...comment, archetype, score };
-      })
-      .sort((a, b) => b.score - a.score);
+        candidatePool.push({ story, comment, archetype, score });
+      }
+    }
 
-    let repliedThisPost = 0;
-    for (const comment of candidateComments) {
+    candidatePool.sort((a, b) => b.score - a.score);
+    let totalRepliedThisRun = 0;
+
+    for (const item of candidatePool) {
+      if (totalRepliedThisRun >= MAX_REPLIES_PER_RUN) break;
       if (dailyCount + totalRepliedThisRun >= MAX_DAILY_REPLIES) break;
-      if (postReplyCount + repliedThisPost >= MAX_REPLIES_PER_POST) break;
       if (isSystemPaused() || (db.isMetaCircuitBreakerActive && db.isMetaCircuitBreakerActive())) break;
 
-      console.log(`[AutoReply] Memproses komentar terpilih @${comment.username} [Arketipe: ${comment.archetype}, Score: ${comment.score}]: "${comment.text.substring(0, 45)}..."`);
+      const { story, comment, archetype, score } = item;
+      console.log(`[AutoReply] Memproses komentar terpilih @${comment.username} [Arketipe: ${archetype}, Score: ${score}]: "${comment.text.substring(0, 45)}..."`);
 
       let postContent = story.topic || story.title;
       try {
@@ -426,35 +428,31 @@ async function runAutoEngagementScan(userId) {
       } catch (e) {}
 
       let replyText = null;
-
-      // Rute PRODUCT_INQUIRY & umum TETAP melewati Zura Gatekeeper + arahkan ke katalog web bio (tanpa raw Shopee URL / nomor fiktif)
-      const initialInquiryDraft = (comment.archetype === 'PRODUCT_INQUIRY' && story.product_name)
-        ? `kemarin gue ambil yg ${String(story.product_name).split(/\s+/).slice(0, 5).join(' ')} kak, linknya udah gue kumpulin di katalog bio (jualan-gue.vercel.app) biar gampang nyarinya`
-        : null;
-
       for (let attempt = 1; attempt <= 2; attempt++) {
-        const draftReply = (attempt === 1 && initialInquiryDraft)
-          ? initialInquiryDraft
-          : await generateEngagementReply(story.title, comment.text, comment.username, {
-              name: story.product_name,
-              url: story.product_url
-            });
+        const draftReply = await generateEngagementReply(story.title, comment.text, comment.username, postContent, recentReplies);
+        if (!draftReply) continue;
 
         const zuraApproved = await consultZuraForReply({
           postTitle: story.title,
-          postContent: postContent,
+          postContent,
           commenter: comment.username,
           commentText: comment.text,
-          draftReply: draftReply || ''
+          draftReply
         });
         if (zuraApproved) {
-          replyText = zuraApproved;
-          break;
+          const finalClean = sanitizeReply(zuraApproved, recentReplies);
+          if (finalClean) {
+            replyText = finalClean;
+            break;
+          }
         }
-        console.log(`[AutoReply] 🔄 Balasan ke @${comment.username} ditolak Zura (Attempt ${attempt}/2), regenerate ulang...`);
+        console.log(`[AutoReply] 🔄 Balasan ke @${comment.username} ditolak Zura/Sanitizer (Attempt ${attempt}/2)...`);
       }
 
-      if (!replyText) continue;
+      if (!replyText) {
+        if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: 'zura_or_qc_rejected' });
+        continue;
+      }
 
       try {
         console.log(`[AutoReply] Menerbitkan balasan ke @${comment.username}: "${replyText}"`);
@@ -470,17 +468,12 @@ async function runAutoEngagementScan(userId) {
         });
 
         totalRepliedThisRun++;
-        repliedThisPost++;
         console.log(`[AutoReply] Sukses membalas komentar #${comment.id} (Reply ID: ${replyMediaId})`);
-
-        const dynamicDelay = Math.floor(Math.random() * 30000) + 15000;
-        await new Promise(r => setTimeout(r, dynamicDelay));
       } catch (err) {
         console.error(`[AutoReply] Gagal membalas komentar #${comment.id}:`, err.message);
         if (err.metaCode || String(err.message).includes('CircuitBreaker')) break;
       }
     }
-  }
 
     return {
       repliedCount: totalRepliedThisRun,
@@ -497,5 +490,6 @@ module.exports = {
   isAskingAboutBot,
   generateEngagementReply,
   sanitizeReply,
-  detectCommentArchetype
+  detectCommentArchetype,
+  isWithinActiveHoursWib
 };

@@ -70,7 +70,7 @@ async function _callGeminiRR(prompt, opts = {}) {
   const keys = collectNumberedKeys('GEMINI_API_KEY', 'GEMINI_API_KEYS');
   const models = opts.models || [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-3-flash-preview'];
   const temp = opts.temperature ?? 0.7;
-  const maxTokens = opts.maxTokens ?? 900;
+  const maxTokens = opts.maxTokens ?? 2048;
   const jsonMode = Boolean(opts.jsonMode);
 
   for (const idx of orderedIndices('gemini', keys.length)) {
@@ -90,7 +90,11 @@ async function _callGeminiRR(prompt, opts = {}) {
         });
         if (res.ok) {
           const data = await res.json();
-          const parts = data.candidates?.[0]?.content?.parts || [];
+          const candidate = data.candidates?.[0];
+          if (candidate?.finishReason === 'MAX_TOKENS') {
+            continue;
+          }
+          const parts = candidate?.content?.parts || [];
           const text = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim();
           if (text) return { text: stripThinkAndFences(text), provider: `Gemini (${model}, key#${idx + 1})` };
           tripCooldown(bucket, 500);
@@ -173,7 +177,9 @@ async function _callOpenRouterFree(prompt, opts = {}) {
     });
     if (res.ok) {
       const data = await res.json();
-      const text = stripThinkAndFences(data.choices?.[0]?.message?.content || '');
+      const choice = data.choices?.[0];
+      if (choice?.finish_reason === 'length') return null;
+      const text = stripThinkAndFences(choice?.message?.content || '');
       if (text) return { text, provider: 'OpenRouter (free)' };
       tripCooldown('openrouter', 500);
     } else {
@@ -214,11 +220,38 @@ async function callSmartJson(prompt, opts = {}) {
   }
 }
 
+function smartTrimComplete(text, maxChars = 480) {
+  const s = String(text || '').trim();
+  if (!s || s.length <= maxChars) return s;
+  const slice = s.slice(0, maxChars);
+  const lastPeriod = Math.max(slice.lastIndexOf('. '), slice.lastIndexOf('! '), slice.lastIndexOf('? '), slice.lastIndexOf('\n'));
+  if (lastPeriod >= Math.floor(maxChars * 0.55)) {
+    return slice.slice(0, lastPeriod + 1).trim();
+  }
+  const lastComma = slice.lastIndexOf(', ');
+  if (lastComma >= Math.floor(maxChars * 0.65)) {
+    return slice.slice(0, lastComma).trim() + '.';
+  }
+  const lastSpace = slice.lastIndexOf(' ');
+  const trimmed = (lastSpace > 0 ? slice.slice(0, lastSpace) : slice).trim();
+  return /[.!?]$/.test(trimmed) ? trimmed : trimmed + '.';
+}
+
+function isTruncatedOrIncomplete(text) {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  if (/(?:\.\.\.|…)$/.test(s)) return true;
+  if (/\b(?:dan|atau|tapi|karena|yg|yang|di|ke|dari|buat|untuk|dengan|terus|bisa|jadi)\s*$/i.test(s)) return true;
+  return false;
+}
+
 module.exports = {
   collectNumberedKeys,
   callSmartText,
   callFastText,
   callSmartJson,
   stripThinkAndFences,
+  smartTrimComplete,
+  isTruncatedOrIncomplete,
   _resetCooldownsForTest,
 };

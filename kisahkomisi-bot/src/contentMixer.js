@@ -1,3 +1,4 @@
+const { smartTrimComplete } = require("./llmPool");
 const path = require('path');
 const fs = require('fs');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
@@ -305,7 +306,7 @@ ATURAN BIAR GAK KELIHATAN BOT AI:
 
   // Bersihkan kutip, markdown asterisks, hashtag, paksa lowercase natural
   text = text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
-  if (text.length > 480) text = text.substring(0, 475) + '...';
+  if (text.length > 480) text = smartTrimComplete(text, 480);
 
   const prodMeta = curateContextualProductMetadata(`${theme} ${text}`, 'hot_take');
 
@@ -368,7 +369,7 @@ ATURAN BIAR GAK KELIHATAN BOT AI:
 
   // Bersihkan kutip, markdown asterisks, hashtag, paksa lowercase natural
   text = text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
-  if (text.length > 480) text = text.substring(0, 475) + '...';
+  if (text.length > 480) text = smartTrimComplete(text, 480);
 
   const prodMeta = curateContextualProductMetadata(`${theme} ${text}`, 'menfess_spill');
 
@@ -430,7 +431,7 @@ ATURAN KETAT:
   }
 
   text = text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
-  if (text.length > 480) text = text.substring(0, 475) + '...';
+  if (text.length > 480) text = smartTrimComplete(text, 480);
 
   return {
     title: `Receh: ${theme.slice(0, 30)}...`,
@@ -489,7 +490,7 @@ ATURAN KETAT:
   }
 
   text = text.replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
-  if (text.length > 480) text = text.substring(0, 475) + '...';
+  if (text.length > 480) text = smartTrimComplete(text, 480);
 
   return {
     title: `Hobi: ${theme.slice(0, 30)}...`,
@@ -557,7 +558,7 @@ Keluarkan HANYA JSON:
       if (parsed && Array.isArray(parsed.slides) && parsed.slides.length >= 2) {
         slides = parsed.slides.slice(0, 2).map(s => {
           let cleaned = String(s).replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim().toLowerCase();
-          if (cleaned.length > 480) cleaned = cleaned.substring(0, 475) + '...';
+          if (cleaned.length > 480) cleaned = smartTrimComplete(cleaned, 480);
           return cleaned;
         }).filter(s => s.length >= 20);
       }
@@ -620,7 +621,7 @@ function sanitizePunchline(punchline) {
   if (!clean || bannedCliches.test(clean) || clean.length < 15) {
     clean = AUTHENTIC_CORPORATE_PUNCHLINES[Math.floor(Math.random() * AUTHENTIC_CORPORATE_PUNCHLINES.length)];
   }
-  if (clean.length > 150) clean = clean.substring(0, 145) + '...';
+  if (clean.length > 150) clean = smartTrimComplete(clean, 150);
   return clean;
 }
 
@@ -657,7 +658,7 @@ function buildFinancialBreakdownText({ incomeJt, location, items, punchline, hea
 
   let fullText = lines.join('\n');
   if (fullText.length > 480) {
-    fullText = fullText.substring(0, 475) + '...';
+    fullText = smartTrimComplete(fullText, 480);
   }
   return fullText;
 }
@@ -1070,7 +1071,7 @@ Balas HANYA JSON VALID tanpa teks lain:
     throw new Error('Draf wave_native mengandung konten iklan/link di Slide 1.');
   }
   if (slide.length > 380) {
-    slide = slide.slice(0, 375).trimEnd();
+    slide = smartTrimComplete(slide, 380);
   }
 
   // Soft-sell Slide 2 metadata ONLY when Zura's catalog_sync found an honest semantic bridge

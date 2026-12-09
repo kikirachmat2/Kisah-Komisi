@@ -1,3 +1,4 @@
+const { smartTrimComplete } = require("./llmPool");
 const db = require('./database');
 
 const THREADS_API_BASE = 'https://graph.threads.net/v1.0';
@@ -112,7 +113,7 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
   }
 
   // Hard limit 500 karakter Meta Threads, amankan di max 485 karakter
-  const safeText = text.length > 490 ? text.substring(0, 485) + '...' : text;
+  const safeText = text.length > 490 ? smartTrimComplete(text, 490) : text;
 
   const effectiveUserId = resolveUserId(userId);
   const createContainerUrl = `${THREADS_API_BASE}/${effectiveUserId}/threads`;

@@ -1,3 +1,4 @@
+const { smartTrimComplete } = require("./llmPool");
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const db = require('./database');
@@ -736,18 +737,18 @@ Keluarkan HANYA JSON:
   // Batasi karakter agar pas di feed Threads:
   // Format A: Maksimal 280 karakter total
   if (isFormatA && cleanParts[0].length > 280) {
-    cleanParts[0] = cleanParts[0].substring(0, 275) + '...';
+    cleanParts[0] = smartTrimComplete(cleanParts[0], 280);
   }
   // Format B Part 1: Maksimal 280 karakter
   if (!isFormatA && cleanParts[0].length > 280) {
-    cleanParts[0] = cleanParts[0].substring(0, 275) + '...';
+    cleanParts[0] = smartTrimComplete(cleanParts[0], 280);
   }
 
   // Slide selanjutnya dibatasi di bawah batas Threads (480 karakter)
   cleanParts = cleanParts.map((slide, idx) => {
     const s = (slide || '').trim();
     if (s.length > 480) {
-      return s.substring(0, 475) + '...';
+      return smartTrimComplete(s, 480);
     }
     return s;
   });
@@ -909,9 +910,9 @@ Keluarkan HANYA JSON:
   // Batasi panjang karakter slide agar pas di feed Threads
   if (cleanParts.length > 3) cleanParts = cleanParts.slice(0, 3);
   if (cleanParts[0] && cleanParts[0].length > 280) {
-    cleanParts[0] = cleanParts[0].substring(0, 275) + '...';
+    cleanParts[0] = smartTrimComplete(cleanParts[0], 280);
   }
-  cleanParts = cleanParts.map(s => (s.length > 480 ? s.substring(0, 475) + '...' : s));
+  cleanParts = cleanParts.map(s => (s.length > 480 ? smartTrimComplete(s, 480) : s));
 
   const topicTag = getAutoTopicTag(parsed.topic || cleanRaw);
 

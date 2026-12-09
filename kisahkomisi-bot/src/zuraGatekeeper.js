@@ -209,8 +209,18 @@ async function consultZuraForStory(storyData) {
     };
   }
 
+  if (verdict.recommended_action === 'REJECT') {
+    console.warn(`[ZuraGatekeeper] ⛔ Zura MEM-VETO draf cerita (recommended_action=REJECT). Draf ditolak!`);
+    return {
+      isApproved: false,
+      slides: storyData.slides,
+      notes: verdict.critique || 'Ditolak total oleh Zura (REJECT)',
+      logicFlaws: verdict.logic_flaws || []
+    };
+  }
+
   // Jika Zura menolak keras dan tidak ada naskah revisi yang valid, VETO TOTAL!
-  if (verdict.is_approved === false || verdict.recommended_action === 'REJECT') {
+  if (verdict.is_approved === false) {
     if (hasRevisedSlides) {
       console.log(`[ZuraGatekeeper] ✨ Draf awal ditolak, tapi Zura menyediakan naskah revisi valid. Menggunakan revisi Zura.`);
       return {

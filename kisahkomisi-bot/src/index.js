@@ -2112,7 +2112,7 @@ cron.schedule('0 3 1,15 * *', async () => {
 // Membalas komentar netizen secara selektif dengan persona Kiki Rachmat
 // Dilengkapi guardrails ketat: Max 3/post, max 10/hari, zero toxicity
 // ==========================================
-cron.schedule('*/10 * * * *', async () => {
+cron.schedule('11,43 * * * *', async () => {
   const userId = process.env.THREADS_USER_ID;
   if (!userId) return;
   console.log('[AutoReply] Menjalankan scan komentar masuk di Threads...');
@@ -2122,7 +2122,7 @@ cron.schedule('*/10 * * * *', async () => {
       await sendAdminAlert(
         `💬 *[Auto-Engage] Kiki Membalas Netizen!*\n\n` +
         `Berhasil membalas *${res.repliedCount} komentar* di Threads secara natural.\n` +
-        `Total interaksi bot hari ini: *${db.getDailyAutoReplyCount()}/10 replies* (Batas aman).`
+        `Total interaksi bot hari ini: *${db.getDailyAutoReplyCount()}/4 replies* (Batas aman).`
       );
     }
   } catch (err) {
