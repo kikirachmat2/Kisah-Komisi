@@ -1768,6 +1768,15 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
       const lastId = typeof publishResult === 'object' ? publishResult.lastPostId : postId;
       const permalink = typeof publishResult === 'object' ? publishResult.permalink : `https://www.threads.net/@${THREADS_USERNAME}`;
 
+      if (!story.id) {
+        story.id = db.addStoryToQueue({
+          title: story.title || `Auto ${label}`,
+          topic: story.topic || 'threads',
+          slides: Array.isArray(slides) ? slides : [firstSlide],
+          formatType: story.format_type || 'micro_affiliate',
+          status: 'queued'
+        });
+      }
       db.markStoryPublished(story.id, postId, lastId, permalink);
 
       if (isCliffhangerCandidate && remainingSlides.length > 0) {
