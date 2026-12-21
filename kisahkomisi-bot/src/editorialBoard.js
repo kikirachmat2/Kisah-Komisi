@@ -474,6 +474,64 @@ async function produceCuratedStory(options = null) {
     throw new Error('Semua percobaan wave_native ditolak dedup / Zura Gatekeeper.');
   }
 
+  // Micro-affiliate 1-slide root (tanpa URL) + 1 reply natural berisi product_url dari product_bank
+  if (formatType === 'micro_affiliate') {
+    const product = typeof db.getRandomUnusedProduct === 'function'
+      ? db.getRandomUnusedProduct()
+      : null;
+    if (product && product.product_url) {
+      const pName = String(product.name || product.product_name || 'barang ini').trim();
+      const pUrl = String(product.product_url).trim();
+      let rootSlide = '';
+      let replySlide = '';
+
+      try {
+        const prompt = (
+          `Buat 1 pasang copy Threads Indonesia yang sangat natural untuk produk "${pName}" (kategori: ${product.category || 'umum'}).\n` +
+          `Aturan STRICT:\n` +
+          `1. root_slide: maksimal 220 karakter, gaya cerita/opini/problem-solving santai khas Threads Indonesia, TANPA URL, TANPA kata jualan keras ("cek keranjang", "beli sekarang", "buruan checkout").\n` +
+          `2. reply_slide: 1 kalimat natural yang menyisipkan link ini persis apa adanya: ${pUrl}\n` +
+          `Kembalikan JSON SAJA: {"root_slide": "...", "reply_slide": "..."}`
+        );
+        const llmRes = await callSmartJson(prompt);
+        if (llmRes && typeof llmRes.root_slide === 'string' && typeof llmRes.reply_slide === 'string') {
+          rootSlide = llmRes.root_slide.replace(/https?:\/\/\S+/gi, '').trim().slice(0, 220);
+          replySlide = llmRes.reply_slide.trim();
+          if (!replySlide.includes(pUrl)) {
+            replySlide = `${replySlide} ${pUrl}`.trim();
+          }
+        }
+      } catch (err) {
+        console.warn('[EditorialBoard] LLM micro_affiliate fallback:', err.message);
+      }
+
+      if (!rootSlide || !replySlide) {
+        const fallbacks = [
+          `Sering kejadian: udah nyari ke mana-mana, ternyata yang beneran kepake tiap hari malah ${pName}.`,
+          `Dulu mikir semua barang sama aja, sampai nyobain ${pName} dan baru kerasa bedanya di pemakaian harian.`,
+          `Salah satu keputusan paling nggak nyesel bulan ini: ganti ke ${pName}, simpel tapi ngaruh banget.`,
+        ];
+        const idx = Math.floor(Math.random() * fallbacks.length);
+        rootSlide = String(product.hook || fallbacks[idx]).replace(/https?:\/\/\S+/gi, '').trim().slice(0, 220);
+        replySlide = `Buat yang nanya kemarin pakai apa, ini yang kupakai: ${pUrl}`;
+      }
+
+      return {
+        title: `${pName} (Micro Affiliate)`,
+        topic: pName,
+        format_type: 'micro_affiliate',
+        product_name: pName,
+        product_url: pUrl,
+        topic_tag: product.category || 'rekomendasi',
+        slides: [rootSlide, replySlide],
+        qcScore: 9.0,
+        qcNotes: '[MicroAffiliate] 1-slide organic root (no URL) + 1 reply with product_url.',
+      };
+    }
+    // Fallback ke hot_take jika product_bank kosong
+    formatType = 'hot_take';
+  }
+
   // Legacy explicit-topic path (only if explicitly invoked by a manual topic/format test)
   if (formatType && formatType !== 'story_affiliate') {
     const { generateMixedPost } = require('./contentMixer');
@@ -608,8 +666,10 @@ async function replenishStockBuffer(targetBuffer = 18) {
     // 2. hot_take (Avg 630 views, Max 3.506 views) - 25% alokasi
     // 3. menfess_spill (Debat komunitas) - 25% alokasi
     const provenViralRotation = [
+      'micro_affiliate',
       'hot_take',
       'menfess_spill',
+      'micro_affiliate',
       'single_life_update',
       'receh_daily'
     ];

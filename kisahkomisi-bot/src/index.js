@@ -1780,7 +1780,8 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
 
       const formatType = story.format_type || (story.product_url ? 'story_affiliate' : 'hot_take');
       let formatBadge = '📖 Cerita Relate + Shopee Affiliate';
-      if (formatType === 'single_life_update') formatBadge = '☕ Life Update Kiki (Real-Time Persona, 0% Iklan)';
+      if (formatType === 'micro_affiliate') formatBadge = '🎯 Micro Affiliate (1-Slide Organik + Reply Link)';
+      else if (formatType === 'single_life_update') formatBadge = '☕ Life Update Kiki (Real-Time Persona, 0% Iklan)';
       else if (formatType === 'anonymous_curhat_story') formatBadge = '📩 Cerita DM Anonim Warganet (Add to thread + Shopee)';
       else if (formatType === 'hot_take') formatBadge = '🔥 Hot Take (1-Liner Sarcasm & Relatable Truth)';
       else if (formatType === 'menfess_spill') formatBadge = '🗣️ Menfess Spill (Crowdsourcing Reply Magnet)';
