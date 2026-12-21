@@ -1447,9 +1447,10 @@ function resolveSlotFormat(dateStr, slotConf) {
   const key = `SLOT_FORMAT_${dateStr}_${slotConf.time}`;
   const { enforcedSlideCount, zeroTopicLock } = getSecondAccountAdaptiveLimits();
   if (zeroTopicLock) {
-    db.setSetting(key, 'wave_native');
-    console.log(`[ZeroTopicTakeover] Slot ${slotConf.slotNumber} (${dateStr}) → format "wave_native" (100% live Threads wave + auto-format Zura)`);
-    return 'wave_native';
+    const targetFmt = (slotConf && slotConf.hasAffiliate) ? 'micro_affiliate' : 'wave_native';
+    db.setSetting(key, targetFmt);
+    console.log(`[ZeroTopicTakeover] Slot ${slotConf.slotNumber} (${dateStr}) → format "${targetFmt}"`);
+    return targetFmt;
   }
 
   const saved = db.getSetting(key);

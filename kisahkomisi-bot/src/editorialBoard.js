@@ -355,7 +355,7 @@ async function produceCuratedStory(options = null) {
 
   let formatType = storyOpts.formatType || storyOpts.format_type || 'wave_native';
   // Enforce zero-topic live wave mode unless caller explicitly supplies a non-wave manual topic/format for legacy testing
-  const useZeroTopicLiveWave = (formatType === 'wave_native') || (!storyOpts.topic && !storyOpts.manualFormatLock);
+  const useZeroTopicLiveWave = (formatType === 'wave_native') || (!storyOpts.topic && !storyOpts.manualFormatLock && formatType !== 'micro_affiliate');
   if (useZeroTopicLiveWave) {
     formatType = 'wave_native';
   }
@@ -625,8 +625,8 @@ async function produceCuratedStory(options = null) {
  * Default 18 konten (~3 hari buffer untuk 6x posting sehari).
  */
 async function replenishStockBuffer(targetBuffer = 18) {
-  // Configurable ownership: default to 'zura' to prevent Node bot rogue generation
-  const generationOwner = process.env.STORY_GENERATION_OWNER || 'zura';
+  // Default to 'node' so autonomous stockpile replenishment works without external Zura trigger
+  const generationOwner = process.env.STORY_GENERATION_OWNER || 'node';
   if (generationOwner !== 'node') {
     console.log(`[EditorialBoard] Autonomous story generation delegated to '${generationOwner}'. Node generation bypassed.`);
     return { status: 'delegated_to_zura', added: 0, currentCount: db.getQueuedStoriesCount() };
