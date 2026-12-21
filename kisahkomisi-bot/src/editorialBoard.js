@@ -476,12 +476,12 @@ async function produceCuratedStory(options = null) {
 
   // Micro-affiliate 1-slide root (tanpa URL) + 1 reply natural berisi product_url dari product_bank
   if (formatType === 'micro_affiliate') {
-    const product = typeof db.getRandomUnusedProduct === 'function'
-      ? db.getRandomUnusedProduct()
+    const product = typeof db.getRandomProduct === 'function'
+      ? db.getRandomProduct()
       : null;
-    if (product && product.product_url) {
+    const pUrl = product ? String(product.affiliate_url || product.product_url || '').trim() : '';
+    if (product && pUrl) {
       const pName = String(product.name || product.product_name || 'barang ini').trim();
-      const pUrl = String(product.product_url).trim();
       let rootSlide = '';
       let replySlide = '';
 
@@ -494,9 +494,10 @@ async function produceCuratedStory(options = null) {
           `Kembalikan JSON SAJA: {"root_slide": "...", "reply_slide": "..."}`
         );
         const llmRes = await callSmartJson(prompt);
-        if (llmRes && typeof llmRes.root_slide === 'string' && typeof llmRes.reply_slide === 'string') {
-          rootSlide = llmRes.root_slide.replace(/https?:\/\/\S+/gi, '').trim().slice(0, 220);
-          replySlide = llmRes.reply_slide.trim();
+        const parsed = (llmRes && llmRes.data && typeof llmRes.data === 'object') ? llmRes.data : llmRes;
+        if (parsed && typeof parsed.root_slide === 'string' && typeof parsed.reply_slide === 'string') {
+          rootSlide = parsed.root_slide.replace(/https?:\/\/\S+/gi, '').trim().slice(0, 220);
+          replySlide = parsed.reply_slide.trim();
           if (!replySlide.includes(pUrl)) {
             replySlide = `${replySlide} ${pUrl}`.trim();
           }
