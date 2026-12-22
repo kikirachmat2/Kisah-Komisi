@@ -98,7 +98,7 @@ async function critiqueAndHumanize(draftText = '', recentTexts = [], context = {
     if (apiKey && typeof fetch === 'function') {
       try {
         const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -136,6 +136,38 @@ function validateTitleAndDraft(title = "", text = "") {
   return { valid: reasons.length === 0, reasons };
 }
 
+
+function deterministicCleanDraft(title = '', text = '', options = {}) {
+  const stripLinks = options.stripLinks !== false;
+  let cleanText = String(text || '');
+  for (const re of SLOP_PATTERNS) {
+    cleanText = cleanText.replace(new RegExp(re.source, 'gi'), '');
+  }
+  if (stripLinks) {
+    cleanText = cleanText.replace(/https?:\/\/\S+/gi, '');
+  }
+  const emojis = cleanText.match(/[\u{1F300}-\u{1FAFF}]/gu) || [];
+  if (emojis.length > 3) {
+    let kept = 0;
+    cleanText = cleanText.replace(/[\u{1F300}-\u{1FAFF}]/gu, (m) => (++kept <= 3 ? m : ''));
+  }
+  cleanText = cleanText.replace(/\s{2,}/g, ' ').trim();
+  if (cleanText.length > 480) {
+    cleanText = cleanText.slice(0, 477).trim() + '...';
+  }
+
+  let cleanTitle = String(title || '').trim();
+  if (!cleanTitle || cleanTitle.length < 6 || /^micro\s+affiliate\b|^story\s*#?\d+|^untitled/i.test(cleanTitle)) {
+    const firstSentence = cleanText.split(/[.!?\n]/)[0] || cleanText;
+    cleanTitle = firstSentence.replace(/\s+/g, ' ').trim().slice(0, 60) || 'Cerita Harian';
+  }
+  return {
+    title: cleanTitle,
+    text: cleanText,
+    changed: cleanTitle !== String(title || '').trim() || cleanText !== String(text || '').trim(),
+  };
+}
+
 module.exports = {
   detectSlop,
   jaccardSimilarity,
@@ -146,4 +178,5 @@ module.exports = {
   readSocialStrategy,
   critiqueAndHumanize,
   validateTitleAndDraft,
+  deterministicCleanDraft,
 };

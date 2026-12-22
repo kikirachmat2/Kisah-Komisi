@@ -66,7 +66,7 @@ async function processInboxCandidates() {
 const { generateStory, processAnonymousStory } = require('./aiStory');
 const { replenishStockBuffer, produceCuratedStory, auditAffiliateLinks } = require('./editorialBoard');
 const { scanThreadsViralTrends, getActiveViralWaves } = require('./socialRadar');
-const { startFleetHeartbeat, stopFleetHeartbeat, isSystemPaused } = require('./zuraGatekeeper');
+const { startFleetHeartbeat, stopFleetHeartbeat, isSystemPaused, consultZuraForStory } = require('./zuraGatekeeper');
 const { 
   trackAllInsights, 
   analyzePerformanceAndStrategize, 
@@ -1751,30 +1751,99 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
 
     try {
       const cleanStory = sanitizeStoryBeforePublish(story);
-      const slides = cleanStory.slides;
+      const slides = Array.isArray(cleanStory.slides) ? [...cleanStory.slides] : [];
       // Fase 2 cliffhanger cron sedang dinonaktifkan; jangan pernah memotong slide ke orphan pending_cliffhangers
       const isCliffhangerCandidate = false;
-      const publishSlides = slides;
+      let publishSlides = [...slides];
       const remainingSlides = [];
+      let firstSlide = String(publishSlides[0] || '');
+      let finalTitle = String(cleanStory.title || story.title || '').trim();
+      const recentTexts = (recentPubs || []).slice(0, 8).map(r => {
+        try {
+          const arr = JSON.parse(r.slides_json || '[]');
+          return String(arr[0] || r.title || '');
+        } catch (_) {
+          return String(r.title || '');
+        }
+      }).filter(Boolean);
 
-      try {
-        const hcPre = await humanizerCritic.critiqueAndHumanize(firstSlide || "", [], { coldStartMode: true });
-        if (hcPre && hcPre.text && hcPre.text.length >= 10) {
-          firstSlide = hcPre.text;
-          if (Array.isArray(slides) && slides.length > 0) slides[0] = firstSlide;
+      let zuraPreviewPassed = false;
+      let previewAttempts = 0;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        previewAttempts = attempt;
+        try {
+          const hcPre = await humanizerCritic.critiqueAndHumanize(firstSlide, recentTexts, {
+            coldStartMode: !isAffiliateActive,
+            recentLinkCount: isAffiliateActive ? 1 : 0,
+          });
+          if (hcPre && hcPre.text && hcPre.text.length >= 10) {
+            firstSlide = hcPre.text;
+            publishSlides[0] = firstSlide;
+          }
+          const vTitle = typeof humanizerCritic.validateTitleAndDraft === 'function'
+            ? humanizerCritic.validateTitleAndDraft(finalTitle, firstSlide)
+            : { valid: true };
+          if (!vTitle.valid && typeof humanizerCritic.deterministicCleanDraft === 'function') {
+            const dc = humanizerCritic.deterministicCleanDraft(finalTitle, firstSlide, { stripLinks: true });
+            finalTitle = dc.title;
+            firstSlide = dc.text;
+            publishSlides[0] = firstSlide;
+          }
+          const zuraVerdict = await consultZuraForStory({
+            topic: story.topic || finalTitle,
+            formatType: story.format_type || targetFormat,
+            productName: isAffiliateActive ? (cleanStory.product_name || '') : '',
+            productUrl: isAffiliateActive ? (cleanStory.product_url || '') : '',
+            slides: publishSlides,
+            targetCharMax: 320,
+          });
+          const zSlides = (zuraVerdict && (zuraVerdict.sanitized_slides || zuraVerdict.rewritten_slides)) || null;
+          if (Array.isArray(zSlides) && zSlides.length > 0 && String(zSlides[0] || '').trim().length >= 15) {
+            publishSlides = zSlides.map(s => String(s || '').trim()).filter(Boolean);
+            firstSlide = publishSlides[0] || firstSlide;
+          }
+          const slopNow = humanizerCritic.detectSlop(firstSlide);
+          if ((!zuraVerdict || zuraVerdict.is_approved !== false) && !slopNow.isSlop && firstSlide.length >= 25) {
+            zuraPreviewPassed = true;
+            break;
+          }
+        } catch (prevErr) {
+          console.warn(`[ZuraPreview Attempt ${attempt}/3] Warning:`, prevErr.message);
         }
-        const vTitle = typeof humanizerCritic.validateTitleAndDraft === "function"
-          ? humanizerCritic.validateTitleAndDraft(story.title, firstSlide)
-          : { valid: true };
-        if (!vTitle.valid && vTitle.reasons && vTitle.reasons.includes("placeholder_title")) {
-          story.title = String(firstSlide || "").replace(/\s+/g, " ").trim().slice(0, 60) || story.title;
+        if (attempt < 3) {
+          try {
+            const regen = await produceCuratedStory({
+              formatType: targetFormat,
+              targetNicheType: slotConf.targetNicheType || 'wave_open',
+              variant: 'B',
+              origin: 'trend_wave',
+              hasAffiliate: isAffiliateActive,
+              withProduct: isAffiliateActive,
+            });
+            if (regen && Array.isArray(regen.slides) && regen.slides.length > 0) {
+              publishSlides = [...regen.slides];
+              firstSlide = String(publishSlides[0] || '');
+              finalTitle = String(regen.title || finalTitle).trim();
+            }
+          } catch (_) {}
         }
-      } catch (_) {}
+      }
+
+      if (typeof humanizerCritic.deterministicCleanDraft === 'function') {
+        const finalClean = humanizerCritic.deterministicCleanDraft(finalTitle, firstSlide, { stripLinks: true });
+        finalTitle = finalClean.title;
+        if (finalClean.text && finalClean.text.length >= 10) {
+          firstSlide = finalClean.text;
+          publishSlides[0] = firstSlide;
+        }
+      }
+      story.title = finalTitle;
+
       const publishResult = await publishStoryToThreads(userId, token, {
-        title: cleanStory.title,
+        title: finalTitle,
         slides: publishSlides,
-        product_name: isCliffhangerCandidate ? null : cleanStory.product_name,
-        product_url: isCliffhangerCandidate ? null : cleanStory.product_url,
+        product_name: isCliffhangerCandidate ? null : (isAffiliateActive ? cleanStory.product_name : null),
+        product_url: isCliffhangerCandidate ? null : (isAffiliateActive ? cleanStory.product_url : null),
         topic_tag: cleanStory.topic_tag || null
       });
 
@@ -1796,9 +1865,14 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
         const hcRes = await humanizerCritic.critiqueAndHumanize(firstSlide || '', [], { coldStartMode: true });
         humanizerCritic.writeBotBusStatus('kisahkomisi', {
           last_publish_at: Date.now() / 1000,
+          today_published: todayWibCount + 1,
+          daily_target: maxPostsPerDay,
+          preview_by: 'zura_autonomous',
+          preview_passed: zuraPreviewPassed,
+          preview_attempts: previewAttempts,
           slop_detected: hcRes.slop.isSlop,
           rewritten: hcRes.rewritten,
-          cold_start_mode: true,
+          cold_start_mode: !isAffiliateActive,
           cooldown_active: false,
         });
       } catch (_) {}
@@ -2285,6 +2359,36 @@ bot.catch((err, ctx) => {
 });
 
 // Start Bot
+
+// Autonomous Daily Quota Catch-Up Cron (10:15, 14:15, 18:15, 21:15 WIB)
+cron.schedule('15 10,14,18,21 * * *', async () => {
+  try {
+    if (isSystemPaused() || isPostingInProgress) return;
+    const dateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+    const wibHour = Number(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta', hour: '2-digit', hour12: false }));
+    const { maxPostsPerDay } = getSecondAccountAdaptiveLimits();
+    const recentPubs = db.getRecentPublishedStories ? db.getRecentPublishedStories(10) : [];
+    const todayPubs = recentPubs.filter(r => {
+      if (!r.published_at) return false;
+      const isoUtc = r.published_at.includes('T') ? r.published_at : r.published_at.replace(' ', 'T') + 'Z';
+      return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
+    });
+    if (todayPubs.length >= maxPostsPerDay) return;
+    const lastPubMs = todayPubs[0]?.published_at
+      ? Date.parse(todayPubs[0].published_at.includes('T') ? todayPubs[0].published_at : todayPubs[0].published_at.replace(' ', 'T') + 'Z')
+      : 0;
+    const hoursSinceLast = lastPubMs ? (Date.now() - lastPubMs) / 3600000 : 99;
+    if ((todayPubs.length === 0 && wibHour >= 10) || hoursSinceLast >= 3.0) {
+      const slotConf = DAILY_SLOTS.find(s => s.slotNumber === Math.min(3, todayPubs.length + 1)) || DAILY_SLOTS[DAILY_SLOTS.length - 1];
+      if (db.getSetting(`VETO_SLOT_${dateStr}_${slotConf.time}`) === 'vetoed') return;
+      console.log(`[QuotaCatchUp] Today=${todayPubs.length}/${maxPostsPerDay}, triggering catch-up for ${slotConf.label}`);
+      await executeScheduledSlot(slotConf.time, slotConf.label, slotConf.slotNumber);
+    }
+  } catch (e) {
+    console.warn('[QuotaCatchUp] Error:', e.message);
+  }
+}, { timezone: 'Asia/Jakarta' });
+
 bot.launch().then(() => {
   console.log('🚀 Kisah Komisi Autopilot Engine AKTIF (Timezone: Asia/Jakarta)!');
   console.log('[Autopilot] Mode Just-in-Time (JIT) aktif: Konten diproduksi fresh sebelum slot tayang.');
