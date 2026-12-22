@@ -1769,6 +1769,19 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
       const lastId = typeof publishResult === 'object' ? publishResult.lastPostId : postId;
       const permalink = typeof publishResult === 'object' ? publishResult.permalink : `https://www.threads.net/@${THREADS_USERNAME}`;
 
+      try {
+        const hcPre = await humanizerCritic.critiqueAndHumanize(firstSlide || "", [], { coldStartMode: true });
+        if (hcPre && hcPre.text && hcPre.text.length >= 10) {
+          firstSlide = hcPre.text;
+          if (Array.isArray(slides) && slides.length > 0) slides[0] = firstSlide;
+        }
+        const vTitle = typeof humanizerCritic.validateTitleAndDraft === "function"
+          ? humanizerCritic.validateTitleAndDraft(story.title, firstSlide)
+          : { valid: true };
+        if (!vTitle.valid && vTitle.reasons && vTitle.reasons.includes("placeholder_title")) {
+          story.title = String(firstSlide || "").replace(/\s+/g, " ").trim().slice(0, 60) || story.title;
+        }
+      } catch (_) {}
       if (!story.id) {
         story.id = db.addStoryToQueue({
           title: story.title || `Auto ${label}`,
@@ -2308,3 +2321,10 @@ process.on('unhandledRejection', (reason, promise) => {
 process.on('uncaughtException', (err) => {
   console.error('[Process] Uncaught Exception:', err);
 });
+
+try {
+  humanizerCritic.writeBotBusStatus('kisahkomisi', { daemon: true, cold_start_mode: true });
+  setInterval(() => {
+    try { humanizerCritic.writeBotBusStatus('kisahkomisi', { daemon: true, cold_start_mode: true }); } catch (_) {}
+  }, 600000);
+} catch (_) {}
