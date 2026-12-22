@@ -2383,7 +2383,8 @@ cron.schedule('15 10,14,18,21 * * *', async () => {
       : 0;
     const hoursSinceLast = lastPubMs ? (Date.now() - lastPubMs) / 3600000 : 99;
     if ((todayPubs.length === 0 && wibHour >= 10) || hoursSinceLast >= 3.0) {
-      const slotConf = DAILY_SLOTS.find(s => s.slotNumber === Math.min(3, todayPubs.length + 1)) || DAILY_SLOTS[DAILY_SLOTS.length - 1];
+      const targetSlotNum = maxPostsPerDay === 1 ? 3 : (maxPostsPerDay === 2 ? Math.min(3, Math.max(2, todayPubs.length + 2)) : Math.min(3, todayPubs.length + 1));
+      const slotConf = DAILY_SLOTS.find(s => s.slotNumber === targetSlotNum) || DAILY_SLOTS[DAILY_SLOTS.length - 1];
       if (db.getSetting(`VETO_SLOT_${dateStr}_${slotConf.time}`) === 'vetoed') return;
       console.log(`[QuotaCatchUp] Today=${todayPubs.length}/${maxPostsPerDay}, triggering catch-up for ${slotConf.label}`);
       await executeScheduledPosting(slotConf.time, slotConf.label, slotConf.slotNumber, true);
