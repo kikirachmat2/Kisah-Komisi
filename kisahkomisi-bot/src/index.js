@@ -1621,10 +1621,12 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJ
 
   // RANDOM JITTER MANUSIAWI (10 s/d 30 menit: 600.000 - 1.800.000 ms)
   // Menghindari footprint posting kaku/robotik pada detik :00 agar aman dari deteksi algoritma Meta
+  let jitterSec = 0;
+  let jitterMin = "0.0";
   if (!skipJitter) {
     const jitterMs = Math.floor(Math.random() * (1800000 - 600000 + 1)) + 600000;
-    const jitterSec = Math.round(jitterMs / 1000);
-    const jitterMin = (jitterMs / 60000).toFixed(1);
+    jitterSec = Math.round(jitterMs / 1000);
+    jitterMin = (jitterMs / 60000).toFixed(1);
     console.log(`[Scheduler] Random jitter manusiawi aktif untuk ${label}: menunggu ${jitterMin} menit (${jitterSec} detik)...`);
     await new Promise(r => setTimeout(r, jitterMs));
   } else {
