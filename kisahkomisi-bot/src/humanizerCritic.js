@@ -10,6 +10,9 @@ const SLOP_PATTERNS = [
   /sebagai kesimpulan/i,
   /tidak dapat dipungkiri/i,
   /tentunya sangat penting/i,
+  /^micro\s+affiliate\b/i,
+  /^story\s*#?\d+/i,
+  /^untitled/i,
 ];
 
 function detectSlop(text = '') {
@@ -120,6 +123,19 @@ async function critiqueAndHumanize(draftText = '', recentTexts = [], context = {
   return { text, rewritten, slop, similarity, risk, coldStartMode: Boolean(context.coldStartMode), strategy };
 }
 
+
+function validateTitleAndDraft(title = "", text = "") {
+  const cleanTitle = String(title || "").trim();
+  const reasons = [];
+  if (!cleanTitle || cleanTitle.length < 6) reasons.push("title_too_short");
+  if (/^micro\s+affiliate\b|^story\s*#?\d+|^untitled/i.test(cleanTitle)) {
+    reasons.push("placeholder_title");
+  }
+  const slop = detectSlop(`${cleanTitle} ${text}`);
+  if (slop.isSlop) reasons.push(...slop.hits);
+  return { valid: reasons.length === 0, reasons };
+}
+
 module.exports = {
   detectSlop,
   jaccardSimilarity,
@@ -129,4 +145,5 @@ module.exports = {
   writeBotBusStatus,
   readSocialStrategy,
   critiqueAndHumanize,
+  validateTitleAndDraft,
 };
