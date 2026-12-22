@@ -1608,7 +1608,7 @@ async function prepareAndNotifyVetoSlot(slotTime, label, slotNumber = null) {
 // ⏰ EKSEKUTOR POSTING DENGAN RANDOM HUMAN JITTER
 // Jitter acak 10-30 menit (600.000 - 1.800.000 ms) agar natural & bebas pola robotik
 // ==========================================
-async function executeScheduledPosting(slotTime, label, slotNumber = null) {
+async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJitter = false) {
   const dateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
   const vetoKey = `VETO_SLOT_${dateStr}_${slotTime}`;
 
@@ -1621,11 +1621,15 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
 
   // RANDOM JITTER MANUSIAWI (10 s/d 30 menit: 600.000 - 1.800.000 ms)
   // Menghindari footprint posting kaku/robotik pada detik :00 agar aman dari deteksi algoritma Meta
-  const jitterMs = Math.floor(Math.random() * (1800000 - 600000 + 1)) + 600000;
-  const jitterSec = Math.round(jitterMs / 1000);
-  const jitterMin = (jitterMs / 60000).toFixed(1);
-  console.log(`[Scheduler] Random jitter manusiawi aktif untuk ${label}: menunggu ${jitterMin} menit (${jitterSec} detik)...`);
-  await new Promise(r => setTimeout(r, jitterMs));
+  if (!skipJitter) {
+    const jitterMs = Math.floor(Math.random() * (1800000 - 600000 + 1)) + 600000;
+    const jitterSec = Math.round(jitterMs / 1000);
+    const jitterMin = (jitterMs / 60000).toFixed(1);
+    console.log(`[Scheduler] Random jitter manusiawi aktif untuk ${label}: menunggu ${jitterMin} menit (${jitterSec} detik)...`);
+    await new Promise(r => setTimeout(r, jitterMs));
+  } else {
+    console.log(`[Scheduler] Catch-up mode: skip jitter untuk ${label}, eksekusi langsung.`);
+  }
 
   // Cek kembali veto pasca-jitter (siapa tahu owner veto saat jitter berjalan)
   if (db.getSetting(vetoKey) === 'vetoed') {
@@ -2382,7 +2386,7 @@ cron.schedule('15 10,14,18,21 * * *', async () => {
       const slotConf = DAILY_SLOTS.find(s => s.slotNumber === Math.min(3, todayPubs.length + 1)) || DAILY_SLOTS[DAILY_SLOTS.length - 1];
       if (db.getSetting(`VETO_SLOT_${dateStr}_${slotConf.time}`) === 'vetoed') return;
       console.log(`[QuotaCatchUp] Today=${todayPubs.length}/${maxPostsPerDay}, triggering catch-up for ${slotConf.label}`);
-      await executeScheduledPosting(slotConf.time, slotConf.label, slotConf.slotNumber);
+      await executeScheduledPosting(slotConf.time, slotConf.label, slotConf.slotNumber, true);
     }
   } catch (e) {
     console.warn('[QuotaCatchUp] Error:', e.message);
