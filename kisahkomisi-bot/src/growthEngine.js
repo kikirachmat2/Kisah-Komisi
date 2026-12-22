@@ -116,6 +116,7 @@ async function trackAllInsights() {
       }
     } catch (err) {
       const msg = String(err?.message || err || '');
+      console.warn(`[GrowthEngine] story#${story.id} insights err: ${msg.slice(0, 120)}`);
       results.errors.push(`story#${story.id}: ${msg.slice(0, 120)}`);
       if (/\[190\]|Session has expired|Error validating access token/i.test(msg)) {
         console.error('[GrowthEngine] 🚨 Meta Access Token expired saat tracking post insights:', msg);

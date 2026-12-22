@@ -3,6 +3,7 @@ require('dotenv').config({ path: path.join(__dirname, '../.env') });
 const fs = require('fs');
 const { Telegraf } = require('telegraf');
 const cron = require('node-cron');
+const humanizerCritic = require('./humanizerCritic');
 const db = require('./database');
 
 // ==========================================
@@ -1778,6 +1779,14 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
         });
       }
       db.markStoryPublished(story.id, postId, lastId, permalink);
+      try {
+        const slopCheck = humanizerCritic.detectSlop(firstSlide || '');
+        humanizerCritic.writeBotBusStatus('kisahkomisi', {
+          last_publish_at: Date.now() / 1000,
+          slop_detected: slopCheck.isSlop,
+          cooldown_active: false,
+        });
+      } catch (_) {}
 
       if (isCliffhangerCandidate && remainingSlides.length > 0) {
         if (db.savePendingCliffhanger) {
