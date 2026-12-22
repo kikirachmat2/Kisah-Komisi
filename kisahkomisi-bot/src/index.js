@@ -1757,18 +1757,6 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
       const publishSlides = slides;
       const remainingSlides = [];
 
-      const publishResult = await publishStoryToThreads(userId, token, {
-        title: cleanStory.title,
-        slides: publishSlides,
-        product_name: isCliffhangerCandidate ? null : cleanStory.product_name,
-        product_url: isCliffhangerCandidate ? null : cleanStory.product_url,
-        topic_tag: cleanStory.topic_tag || null
-      });
-
-      const postId = typeof publishResult === 'object' ? publishResult.rootPostId : publishResult;
-      const lastId = typeof publishResult === 'object' ? publishResult.lastPostId : postId;
-      const permalink = typeof publishResult === 'object' ? publishResult.permalink : `https://www.threads.net/@${THREADS_USERNAME}`;
-
       try {
         const hcPre = await humanizerCritic.critiqueAndHumanize(firstSlide || "", [], { coldStartMode: true });
         if (hcPre && hcPre.text && hcPre.text.length >= 10) {
@@ -1782,6 +1770,18 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
           story.title = String(firstSlide || "").replace(/\s+/g, " ").trim().slice(0, 60) || story.title;
         }
       } catch (_) {}
+      const publishResult = await publishStoryToThreads(userId, token, {
+        title: cleanStory.title,
+        slides: publishSlides,
+        product_name: isCliffhangerCandidate ? null : cleanStory.product_name,
+        product_url: isCliffhangerCandidate ? null : cleanStory.product_url,
+        topic_tag: cleanStory.topic_tag || null
+      });
+
+      const postId = typeof publishResult === 'object' ? publishResult.rootPostId : publishResult;
+      const lastId = typeof publishResult === 'object' ? publishResult.lastPostId : postId;
+      const permalink = typeof publishResult === 'object' ? publishResult.permalink : `https://www.threads.net/@${THREADS_USERNAME}`;
+
       if (!story.id) {
         story.id = db.addStoryToQueue({
           title: story.title || `Auto ${label}`,
