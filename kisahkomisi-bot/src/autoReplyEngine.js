@@ -456,6 +456,9 @@ async function runAutoEngagementScan(userId) {
 
       try {
         console.log(`[AutoReply] Menerbitkan balasan ke @${comment.username}: "${replyText}"`);
+        const hc = require('./humanizerCritic');
+        const hcRes = await hc.critiqueAndHumanize(replyText, [], { coldStartMode: true });
+        replyText = hcRes.text || replyText;
         const replyMediaId = await publishTextPost(userId, token, replyText, comment.id);
 
         db.logAutoReply({

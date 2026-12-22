@@ -70,6 +70,56 @@ function writeBotBusStatus(botName, payload = {}, busDir = '/var/lib/lazarus-bus
   return true;
 }
 
+function readSocialStrategy(strategyPath = '/var/lib/lazarus-bus/zura-out/social_strategy.json') {
+  try {
+    if (fs.existsSync(strategyPath)) return JSON.parse(fs.readFileSync(strategyPath, 'utf-8'));
+  } catch (_) {}
+  return { champion: { format: 'tech_radar_story', allocation_pct: 70 }, challenger: { format: 'micro_affiliate', allocation_pct: 30 } };
+}
+
+async function critiqueAndHumanize(draftText = '', recentTexts = [], context = {}) {
+  const slop = detectSlop(draftText);
+  const similarity = checkSimilarityGuard(draftText, recentTexts, 0.45);
+  const risk = evaluateWhatIfRisk(draftText, context.recentLinkCount || 0);
+  const strategy = readSocialStrategy();
+  let text = String(draftText || '');
+  let rewritten = false;
+
+  if (context.coldStartMode || risk.stripLink) {
+    text = text.replace(/https?:\/\/\S+/gi, '').replace(/\s{2,}/g, ' ').trim();
+    rewritten = true;
+  }
+
+  if (slop.isSlop || similarity.duplicate || risk.riskScore >= 7) {
+    const apiKey = (process.env.GEMINI_API_KEY || '').split(',')[0].trim();
+    if (apiKey && typeof fetch === 'function') {
+      try {
+        const res = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: `Rewrite naturally in Indonesian without AI clichés or hard-sell tone. Keep it concise:\n\n${text}` }] }],
+            }),
+          }
+        );
+        const data = await res.json();
+        const out = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+        if (out) {
+          text = out;
+          rewritten = true;
+        }
+      } catch (_) {}
+    }
+    if (!rewritten) {
+      text = text.replace(/di era digital|mari kita bahas|sebagai kesimpulan|tidak dapat dipungkiri/gi, '').replace(/\s{2,}/g, ' ').trim();
+      rewritten = true;
+    }
+  }
+  return { text, rewritten, slop, similarity, risk, coldStartMode: Boolean(context.coldStartMode), strategy };
+}
+
 module.exports = {
   detectSlop,
   jaccardSimilarity,
@@ -77,4 +127,6 @@ module.exports = {
   evaluateWhatIfRisk,
   evaluateCooldownMode,
   writeBotBusStatus,
+  readSocialStrategy,
+  critiqueAndHumanize,
 };
