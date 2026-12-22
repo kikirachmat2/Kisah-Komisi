@@ -68,7 +68,7 @@ function orderedIndices(provider, n) {
 
 async function _callGeminiRR(prompt, opts = {}) {
   const keys = collectNumberedKeys('GEMINI_API_KEY', 'GEMINI_API_KEYS');
-  const models = opts.models || [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-3-flash-preview'];
+  const models = opts.models || [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-3.5-flash-lite'];
   const temp = opts.temperature ?? 0.7;
   const maxTokens = opts.maxTokens ?? 2048;
   const jsonMode = Boolean(opts.jsonMode);
@@ -192,14 +192,14 @@ async function _callOpenRouterFree(prompt, opts = {}) {
 }
 
 async function callSmartText(prompt, opts = {}) {
-  return (await _callGeminiRR(prompt, { ...opts, models: ['gemini-3-flash-preview', process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'] }))
+  return (await _callGeminiRR(prompt, { ...opts, models: ['gemini-3.5-flash-lite', process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'] }))
     || (await _callGroqRR(prompt, { ...opts, groqModels: ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b'] }))
     || (await _callOpenRouterFree(prompt, opts));
 }
 
 async function callFastText(prompt, opts = {}) {
   return (await _callGroqRR(prompt, { ...opts, groqModels: ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'] }))
-    || (await _callGeminiRR(prompt, { ...opts, models: [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-3-flash-preview'] }))
+    || (await _callGeminiRR(prompt, { ...opts, models: [process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite', 'gemini-3.5-flash-lite'] }))
     || (await _callOpenRouterFree(prompt, opts));
 }
 
