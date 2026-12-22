@@ -2382,7 +2382,7 @@ cron.schedule('15 10,14,18,21 * * *', async () => {
       const slotConf = DAILY_SLOTS.find(s => s.slotNumber === Math.min(3, todayPubs.length + 1)) || DAILY_SLOTS[DAILY_SLOTS.length - 1];
       if (db.getSetting(`VETO_SLOT_${dateStr}_${slotConf.time}`) === 'vetoed') return;
       console.log(`[QuotaCatchUp] Today=${todayPubs.length}/${maxPostsPerDay}, triggering catch-up for ${slotConf.label}`);
-      await executeScheduledSlot(slotConf.time, slotConf.label, slotConf.slotNumber);
+      await executeScheduledPosting(slotConf.time, slotConf.label, slotConf.slotNumber);
     }
   } catch (e) {
     console.warn('[QuotaCatchUp] Error:', e.message);
@@ -2426,9 +2426,24 @@ process.on('uncaughtException', (err) => {
   console.error('[Process] Uncaught Exception:', err);
 });
 
-try {
-  humanizerCritic.writeBotBusStatus('kisahkomisi', { daemon: true, cold_start_mode: true });
-  setInterval(() => {
-    try { humanizerCritic.writeBotBusStatus('kisahkomisi', { daemon: true, cold_start_mode: true }); } catch (_) {}
-  }, 600000);
-} catch (_) {}
+function emitKisahKomisiHeartbeat() {
+  try {
+    const dateStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+    const { maxPostsPerDay } = getSecondAccountAdaptiveLimits();
+    const recentPubs = db.getRecentPublishedStories ? db.getRecentPublishedStories(10) : [];
+    const todayWibCount = recentPubs.filter(r => {
+      if (!r.published_at) return false;
+      const isoUtc = r.published_at.includes('T') ? r.published_at : r.published_at.replace(' ', 'T') + 'Z';
+      return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
+    }).length;
+    humanizerCritic.writeBotBusStatus('kisahkomisi', {
+      daemon: true,
+      cold_start_mode: true,
+      today_published: todayWibCount,
+      daily_target: maxPostsPerDay,
+      preview_by: 'zura_autonomous',
+    });
+  } catch (_) {}
+}
+emitKisahKomisiHeartbeat();
+setInterval(emitKisahKomisiHeartbeat, 600000);
