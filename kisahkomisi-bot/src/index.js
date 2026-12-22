@@ -1780,10 +1780,12 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null) {
       }
       db.markStoryPublished(story.id, postId, lastId, permalink);
       try {
-        const slopCheck = humanizerCritic.detectSlop(firstSlide || '');
+        const hcRes = await humanizerCritic.critiqueAndHumanize(firstSlide || '', [], { coldStartMode: true });
         humanizerCritic.writeBotBusStatus('kisahkomisi', {
           last_publish_at: Date.now() / 1000,
-          slop_detected: slopCheck.isSlop,
+          slop_detected: hcRes.slop.isSlop,
+          rewritten: hcRes.rewritten,
+          cold_start_mode: true,
           cooldown_active: false,
         });
       } catch (_) {}
