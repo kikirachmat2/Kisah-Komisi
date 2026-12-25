@@ -1448,7 +1448,8 @@ function resolveSlotFormat(dateStr, slotConf) {
   const key = `SLOT_FORMAT_${dateStr}_${slotConf.time}`;
   const { enforcedSlideCount, zeroTopicLock } = getSecondAccountAdaptiveLimits();
   if (zeroTopicLock) {
-    const targetFmt = (slotConf && slotConf.hasAffiliate) ? 'micro_affiliate' : 'wave_native';
+    const dayNum = Math.floor(new Date(dateStr + "T00:00:00Z").getTime() / 86400000);
+    const targetFmt = (slotConf && slotConf.hasAffiliate && (dayNum % 5 === 0)) ? 'micro_affiliate' : 'wave_native';
     db.setSetting(key, targetFmt);
     console.log(`[ZeroTopicTakeover] Slot ${slotConf.slotNumber} (${dateStr}) → format "${targetFmt}"`);
     return targetFmt;
