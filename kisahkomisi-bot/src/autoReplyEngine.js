@@ -171,6 +171,12 @@ function detectCommentArchetype(text) {
   if (/ujung|jualan|promo|shopee|affiliate|iklan|komisi|endorse|dagang/i.test(lower)) {
     return 'AFFILIATE_CRITIC';
   }
+  if (/(gaji\s*(ku|gw|gue|aku|saya)\s*\d|\d+\s*jt|\d+\s*juta)/i.test(lower)) {
+    return 'CURHAT_SHARING';
+  }
+  if (/(spill\s*kos|kos(an)?\s*(daerah|mana|di\s*mana)|daerah\s*mana|ada\s*yg\s*kosong)/i.test(lower)) {
+    return 'ASK_LOCATION';
+  }
   if (/(gaji|duit|uang|sisa|hilang|skincare|jajan|nongki|ngitung|kurang|salah hitung|biaya|cicilan|meta\.ai)/i.test(lower)) {
     return 'AUDITOR_EXPENSE';
   }
