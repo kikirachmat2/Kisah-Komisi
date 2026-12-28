@@ -31,5 +31,10 @@ Inherits global right-hand rules from `~/.gemini/GEMINI.md` (token efficiency fi
 - **Live Verification (code/config changes)**: Confirm service `online`/`active`, restart counter stable, 30–60s logs clean of unhandled rejections/syntax errors, and original symptom resolved.
 - **Docs/Rules-only changes**: Commit + push to `origin/main` without restarting live PM2 worker unnecessarily.
 
-## 4. Mandatory Engineering Log & Upgrade Thinking
+## 4. Autonomy, Self-Healing & Mac-Clean Execution
+- **Zero-HITL Cashflow Engine**: Operate scheduling, deterministic JS math, Zura advisory gating, publish, bumper-reply, and insights feedback loop autonomously without human operational approval.
+- **Ultra-Human Voice & Self-Healing**: Write natural Indonesian copy with zero bot tells/templates. On Zura/API failure, fail-closed with bounded retry/backoff — never emit canned fallback replies.
+- **Mac = Code-Only**: Author, `node --check`, and run unit tests on Mac; execute live `src/index.js` bot & PM2/systemd reloads strictly on `SG2 Executor` (`213.35.118.26`, `/home/ubuntu/kisahkomisi-bot`).
+
+## 5. Mandatory Engineering Log & Upgrade Thinking
 - Append every non-trivial change to `docs/ENGINEERING_LOG.md` with root-to-leaf trace (scheduler -> generator -> JS math -> Zura advisory -> publish/auto-reply), verification proof, and 1–2 concrete Next-Level Upgrade proposals.
