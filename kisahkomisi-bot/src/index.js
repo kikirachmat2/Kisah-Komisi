@@ -1296,10 +1296,10 @@ async function recordPeriodicSnapshots() {
     if (isNaN(pubTime)) {
       // Fallback: ambil timestamp terbit langsung dari Graph API Threads
       try {
-        const metaRes = await fetch(`https://graph.threads.net/v1.0/${story.threads_media_id}?fields=timestamp`, {
+        const metaRes = await (require('./threads').metaFetch)(`https://graph.threads.net/v1.0/${story.threads_media_id}?fields=timestamp`, {
           headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(15000)
-        });
+        }, 'snapshot_timestamp');
         if (metaRes.ok) {
           const metaJson = await metaRes.json();
           if (metaJson.timestamp) {
@@ -1335,10 +1335,10 @@ async function recordPeriodicSnapshots() {
     if (intervalsToCheck.length > 0) {
       try {
         const insUrl = `https://graph.threads.net/v1.0/${story.threads_media_id}/insights?metric=views,likes,replies,reposts,quotes`;
-        const res = await fetch(insUrl, {
+        const res = await (require('./threads').metaFetch)(insUrl, {
           headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(15000)
-        });
+        }, 'snapshot_insights');
         if (!res.ok) {
           const errSnippet = await res.text().catch(() => '');
           console.warn(`[Snapshot] Skip simpan snapshot #${story.id}: Graph API HTTP ${res.status}: ${errSnippet.slice(0, 120)}`);
@@ -1490,8 +1490,7 @@ async function prepareAndNotifyVetoSlot(slotTime, label, slotNumber = null) {
       const isoUtc = r.published_at.includes('T') ? r.published_at : r.published_at.replace(' ', 'T') + 'Z';
       return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
     }).length;
-    const slotDisabled = (maxPostsPerDay === 1 && slotConf.slotNumber !== 3)
-      || (maxPostsPerDay === 2 && slotConf.slotNumber === 1);
+    const slotDisabled = maxPostsPerDay <= 1 && slotConf.slotNumber !== 3;
     if (todayWibCount >= maxPostsPerDay || slotDisabled) {
       console.log(`[VetoWindow] Kuota harian Zura (${maxPostsPerDay} post/hari) sudah terpenuhi atau slot #${slotConf.slotNumber} dinonaktifkan. Skip produksi & veto alert.`);
       return;
@@ -1679,8 +1678,7 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJ
       const isoUtc = r.published_at.includes('T') ? r.published_at : r.published_at.replace(' ', 'T') + 'Z';
       return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
     }).length;
-    const slotDisabled = (maxPostsPerDay === 1 && slotConf.slotNumber !== 3)
-      || (maxPostsPerDay === 2 && slotConf.slotNumber === 1);
+    const slotDisabled = maxPostsPerDay <= 1 && slotConf.slotNumber !== 3;
     if (todayWibCount >= maxPostsPerDay || slotDisabled) {
       console.warn(`[Scheduler] Kuota harian Zura tercapai (${todayWibCount}/${maxPostsPerDay} post) atau slot #${slotConf.slotNumber} nonaktif. Slot ${label} dilewati.`);
       return;

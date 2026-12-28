@@ -3,6 +3,33 @@ const db = require('./database');
 
 const THREADS_API_BASE = 'https://graph.threads.net/v1.0';
 const META_FETCH_TIMEOUT_MS = 15000;
+const META_RATE_LIMIT_CODES = new Set([4, 17, 32, 368, 613]);
+
+async function metaFetch(url, options = {}, label = 'meta_api') {
+  if (db.isMetaCircuitBreakerActive()) {
+    const status = db.getMetaCircuitBreakerStatus();
+    const err = new Error(`[CircuitBreaker:${label}] Meta API paused ${status.remainingMinutes}m left: ${status.reason}`);
+    err.circuitBreakerOpen = true;
+    throw err;
+  }
+  const opts = { signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS), ...options };
+  const res = await fetch(url, opts);
+  if (res.status === 429) {
+    db.tripMetaCircuitBreaker(`Meta HTTP 429 (${label})`, 120);
+    return res;
+  }
+  if (!res.ok) {
+    try {
+      const cloneJson = await res.clone().json();
+      const code = cloneJson?.error?.code;
+      if (META_RATE_LIMIT_CODES.has(code)) {
+        const dur = code === 368 ? 360 : 120;
+        db.tripMetaCircuitBreaker(`Meta API limit [${code}] (${label}): ${cloneJson.error.message || ''}`, dur);
+      }
+    } catch (_) {}
+  }
+  return res;
+}
 
 async function safeParseJsonResponse(res) {
   const rawText = await res.text();
@@ -36,16 +63,26 @@ function resolveUserId(explicitUserId) {
 /**
  * Auto-refresh token Threads Long-Lived (Perpanjang masa aktif 60 hari lagi)
  */
-async function refreshThreadsToken() {
+async function refreshThreadsToken(options = {}) {
   const currentToken = getActiveAccessToken();
   if (!currentToken) {
     throw new Error('Tidak ada access token Threads yang tersedia di database atau .env.');
   }
+  const minAgeDays = Number(options.minAgeDays ?? 0);
+  if (!options.force && minAgeDays > 0) {
+    const lastStr = db.getSetting('THREADS_TOKEN_REFRESHED_AT');
+    if (lastStr) {
+      const ageDays = (Date.now() - new Date(lastStr).getTime()) / 86400000;
+      if (!Number.isNaN(ageDays) && ageDays < minAgeDays) {
+        return { skipped: true, ageDays: Math.round(ageDays * 10) / 10 };
+      }
+    }
+  }
 
   const url = `https://graph.threads.net/refresh_access_token?grant_type=th_refresh_token&access_token=${encodeURIComponent(currentToken)}`;
-  const res = await fetch(url, {
+  const res = await metaFetch(url, {
     signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
-  });
+  }, 'refreshThreadsToken');
   const data = await safeParseJsonResponse(res);
 
   if (res.ok && data.access_token) {
@@ -66,10 +103,10 @@ async function waitForContainerFinished(containerId, accessToken, maxAttempts = 
   const statusUrl = `${THREADS_API_BASE}/${containerId}?fields=status,error_message`;
   for (let i = 0; i < maxAttempts; i++) {
     try {
-      const res = await fetch(statusUrl, {
+      const res = await metaFetch(statusUrl, {
         headers: { 'Authorization': `Bearer ${accessToken}` },
         signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
-      });
+      }, 'waitForContainerFinished');
       const data = await safeParseJsonResponse(res);
       if (data.error) {
         const code = data.error.code;
@@ -137,7 +174,7 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
 
   for (let cAttempt = 1; cAttempt <= 3; cAttempt++) {
     try {
-      const containerRes = await fetch(createContainerUrl, {
+      const containerRes = await metaFetch(createContainerUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -145,7 +182,7 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
         },
         signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS),
         body: JSON.stringify(payload)
-      });
+      }, 'createContainer');
 
       const resJson = await safeParseJsonResponse(containerRes);
       if (containerRes.ok && resJson.id) {
@@ -196,7 +233,7 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
 
   for (let attempt = 1; attempt <= 4; attempt++) {
     try {
-      const publishRes = await fetch(publishUrl, {
+      const publishRes = await metaFetch(publishUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -206,7 +243,7 @@ async function publishTextPost(userId, accessToken, text, replyToId = null, topi
         body: JSON.stringify({
           creation_id: containerData.id
         })
-      });
+      }, 'threads_publish');
 
       const publishData = await safeParseJsonResponse(publishRes);
       if (publishRes.ok && publishData.id) {
@@ -255,10 +292,10 @@ async function getPublishingLimit(userId, accessToken) {
   const tokenToUse = getActiveAccessToken() || accessToken;
   const effectiveUserId = resolveUserId(userId);
   const url = `${THREADS_API_BASE}/${effectiveUserId}/threads_publishing_limit?fields=quota_usage,config,reply_quota_usage,reply_config`;
-  const res = await fetch(url, {
+  const res = await metaFetch(url, {
     headers: { 'Authorization': `Bearer ${tokenToUse}` },
     signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
-  });
+  }, 'threads_api');
   return await safeParseJsonResponse(res);
 }
 
@@ -370,10 +407,10 @@ async function getAccountInsights(userId, accessToken) {
   const tokenToUse = getActiveAccessToken() || accessToken;
   const effectiveUserId = resolveUserId(userId);
   const url = `${THREADS_API_BASE}/${effectiveUserId}/threads_insights?metric=views,likes,replies,reposts,quotes`;
-  const res = await fetch(url, {
+  const res = await metaFetch(url, {
     headers: { 'Authorization': `Bearer ${tokenToUse}` },
     signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
-  });
+  }, 'threads_api');
   if (!res.ok) {
     const errText = await res.text();
     throw new Error(`Gagal mengambil account insights: HTTP ${res.status} - ${errText}`);
@@ -387,10 +424,10 @@ async function getAccountInsights(userId, accessToken) {
 async function getMediaInsights(mediaId, accessToken) {
   const tokenToUse = getActiveAccessToken() || accessToken;
   const url = `${THREADS_API_BASE}/${mediaId}/insights?metric=views,likes,replies,reposts,quotes`;
-  const res = await fetch(url, {
+  const res = await metaFetch(url, {
     headers: { 'Authorization': `Bearer ${tokenToUse}` },
     signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
-  });
+  }, 'threads_api');
   if (!res.ok) {
     const errText = await res.text();
     throw new Error(`Gagal mengambil media insights: HTTP ${res.status} - ${errText}`);
@@ -484,10 +521,10 @@ async function getExternalReplyCount(mediaId, myUsername = (process.env.THREADS_
 
     while (url && pageCount < 5) {
       pageCount++;
-      const res = await fetch(url, {
+      const res = await metaFetch(url, {
         headers: { 'Authorization': `Bearer ${tokenToUse}` },
         signal: AbortSignal.timeout(META_FETCH_TIMEOUT_MS)
-      });
+      }, 'getExternalReplyCount');
       if (!res.ok) break;
       const json = await safeParseJsonResponse(res);
       if (!json.data || !Array.isArray(json.data)) break;
@@ -506,6 +543,7 @@ async function getExternalReplyCount(mediaId, myUsername = (process.env.THREADS_
 }
 
 module.exports = {
+  metaFetch,
   publishTextPost,
   publishStoryToThreads,
   splitBySentence,

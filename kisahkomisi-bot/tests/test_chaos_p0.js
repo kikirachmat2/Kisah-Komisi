@@ -61,10 +61,26 @@ function testAutoReplyProductInquiryAndHumanizeBeforeSanitize() {
 
 function testLlmPoolVerifiedModelsAndLogging() {
   const lp = fs.readFileSync(path.join(SRC, 'llmPool.js'), 'utf8');
-  assert(!lp.includes('gemini-3.5-flash-lite'), 'Must remove unverified gemini-3.5-flash-lite default');
-  assert(!lp.includes('qwen/qwen3.8-27b'), 'Must remove unverified qwen/qwen3.8-27b default');
-  assert(lp.includes('gemini-2.5-flash-lite'), 'Must use verified gemini-2.5-flash-lite default');
+  const hc = fs.readFileSync(path.join(SRC, 'humanizerCritic.js'), 'utf8');
+  const th = fs.readFileSync(path.join(SRC, 'threads.js'), 'utf8');
+  const idx = fs.readFileSync(path.join(SRC, 'index.js'), 'utf8');
+  const eb = fs.readFileSync(path.join(SRC, 'editorialBoard.js'), 'utf8');
+  // Live-verified Dec 2026 models ONLY (gemini-2.5-* & llama-3.3-70b-versatile are retired 404!)
+  assert(!lp.includes('gemini-2.5-'), 'Must NOT use retired gemini-2.5-* models');
+  assert(!lp.includes('llama-3.3-70b-versatile'), 'Must NOT use retired llama-3.3-70b-versatile');
+  assert(lp.includes('gemini-3.5-flash-lite') && lp.includes('gemini-3.7-flash'), 'Must use live Gemini 3.5/3.7 models');
+  assert(lp.includes('openai/gpt-oss-120b') && lp.includes('qwen/qwen3.8-27b'), 'Must use live Groq models');
+  assert(lp.includes('consumeDailyLlmBudget'), 'Must enforce daily LLM call ceiling');
   assert(lp.includes('component=gemini') && lp.includes('component=groq'), 'Must log structured LLM errors');
+  assert(!hc.includes('?key='), 'humanizerCritic must NOT leak API key in URL query');
+  assert(th.includes('async function metaFetch(') && th.includes('minAgeDays'), 'threads.js must route via metaFetch and enforce token age guard');
+  assert(idx.includes('maxPostsPerDay <= 1 && slotConf.slotNumber !== 3'), 'VetoWindow must allow slot #1 when maxPostsPerDay >= 2');
+  assert(eb.includes('[Zura Unified QC]'), 'story_affiliate must use unified single QC pass');
+  const pool = require('../src/llmPool');
+  pool._resetCooldownsForTest();
+  assert.strictEqual(pool.consumeDailyLlmBudget(1), true);
+  assert.strictEqual(pool.consumeDailyLlmBudget(1), false);
+  pool._resetCooldownsForTest();
 }
 
 testIndexZuraVetoAndLockBeforeJitter();

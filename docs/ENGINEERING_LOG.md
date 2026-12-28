@@ -38,3 +38,15 @@ Persistent technical memory for `@kikipunyacerita` content engine, deterministic
 - **Upgrade Next**:
   1. Share the Meta `429`/368 `MetaCircuitBreaker` across read endpoints (`fetchPostComments`, insights) and auto-refresh Threads token when age >45d with exponential backoff.
   2. Clean SG2 local commit `6f6a922` (`data.stale_dec21/*.db`) so `/home/ubuntu/kisahkomisi-bot` tracks `origin/main` cleanly via fast-forward.
+
+## 2026-12-29 | Wave 2 | Kisah Komisi Live Dec 2026 Models, metaFetch Breaker, Unified QC & SG2 Git Clean
+- **Files**: `kisahkomisi-bot/src/llmPool.js`, `src/humanizerCritic.js`, `src/threads.js`, `src/growthEngine.js`, `src/index.js`, `src/editorialBoard.js`, `tests/test_chaos_p0.js`
+- **Root Cause & Logic Trace**:
+  1. Wave 1 swapped in `gemini-2.5-flash-lite`/`llama-3.3-70b-versatile`, which live SG2 probing confirmed are **retired (HTTP 404)** in Dec 2026. Live models are `gemini-3.5-flash-lite`, `gemini-3.7-flash`, `gemini-3.1-flash-lite`, `gemini-flash-latest`, and Groq `openai/gpt-oss-120b`, `qwen/qwen3.8-27b`, `openai/gpt-oss-20b`.
+  2. `humanizerCritic.js` passed `?key=` in URL query instead of `x-goog-api-key` header.
+  3. Read endpoints, token refresh, `growthEngine.js`, and `index.js` snapshot calls bypassed `db.isMetaCircuitBreakerActive()`/`tripMetaCircuitBreaker()`.
+  4. `VetoWindow` disabled Slot #1 even when `maxPostsPerDay=2`, logging daily skips at 04:30 WIB.
+  5. `story_affiliate` ran double LLM QC (`evaluateStoryWithQC` + `consultZuraForStory`) per attempt.
+- **Fix/Change**: Restored live Dec 2026 Gemini/Groq models + daily LLM call ceiling (`MAX_DAILY_LLM_CALLS=250`) + per-model 400/404 cooldown + Groq 400 `response_format` retry; moved Gemini auth to header; routed all Threads API fetches through `metaFetch()` with 429/code breaker + `minAgeDays` token refresh guard; fixed `slotDisabled = maxPostsPerDay <= 1 && slotConf.slotNumber !== 3`; unified `story_affiliate` to 1 Zura QC pass.
+- **Verification Proof**: `node --check`, `test_chaos_p0.js`, `test_vera_unfreeze.js`, `test_suite.js`, SG2 git clean sync (`origin/main`) & live `kisahkomisi-bot.service` active.
+- **Next-Level Upgrade Proposal**: Mirror refreshed Threads token atomically to `/etc/zura/secrets.env` or shared bus metadata so external health watchers never read stale `.env` token age.

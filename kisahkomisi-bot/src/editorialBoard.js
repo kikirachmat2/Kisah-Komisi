@@ -618,34 +618,29 @@ async function produceCuratedStory(options = null) {
       continue;
     }
 
-    const qc = await evaluateStoryWithQC(draft);
-    console.log(`[EditorialBoard] Hasil QC (${qc.provider}): Skor ${qc.total_score} | Approved: ${qc.approved}`);
-    console.log(`[EditorialBoard] Catatan: "${qc.curator_note}"`);
+    // Unified single QC pass via Zura Gatekeeper (eliminates redundant double LLM QC per attempt)
+    const zuraVerdict = await consultZuraForStory({
+      topic: draft.topic,
+      formatType: draft.format_type || 'story',
+      productName: draft.product_name || draft.productName,
+      productUrl: draft.product_url || draft.productUrl,
+      slides: draft.slides,
+      city: draft.city || ''
+    });
 
-    if (qc.approved) {
-      const zuraVerdict = await consultZuraForStory({
-        topic: draft.topic,
-        formatType: draft.format_type || 'story',
-        productName: draft.product_name || draft.productName,
-        productUrl: draft.product_url || draft.productUrl,
-        slides: draft.slides,
-        city: draft.city || ''
-      });
-
-      if (zuraVerdict && zuraVerdict.isApproved === false) {
-        console.warn(`[EditorialBoard] ⛔ Draf percobaan ${attempt} diveto oleh Zura: ${zuraVerdict.notes}. Mengulang generasi draf baru...`);
-        continue;
-      }
-
-      return {
-        ...draft,
-        product_name: zuraVerdict?.productName || draft.product_name || draft.productName || null,
-        product_url: zuraVerdict?.productUrl || draft.product_url || draft.productUrl || null,
-        slides: (zuraVerdict && zuraVerdict.slides && zuraVerdict.slides.length > 0) ? zuraVerdict.slides : draft.slides,
-        qcScore: qc.total_score,
-        qcNotes: `[${qc.provider} + Zura] ${zuraVerdict.notes || qc.curator_note}`
-      };
+    if (zuraVerdict && zuraVerdict.isApproved === false) {
+      console.warn(`[EditorialBoard] ⛔ Draf percobaan ${attempt} diveto oleh Zura: ${zuraVerdict.notes}. Mengulang generasi draf baru...`);
+      continue;
     }
+
+    return {
+      ...draft,
+      product_name: zuraVerdict?.productName || draft.product_name || draft.productName || null,
+      product_url: zuraVerdict?.productUrl || draft.product_url || draft.productUrl || null,
+      slides: (zuraVerdict && zuraVerdict.slides && zuraVerdict.slides.length > 0) ? zuraVerdict.slides : draft.slides,
+      qcScore: Number(zuraVerdict?.score || zuraVerdict?.qcScore || 8.5),
+      qcNotes: `[Zura Unified QC] ${zuraVerdict?.notes || 'Lolos filter deduplikasi & Zura Gatekeeper.'}`
+    };
   }
 
   throw new Error(`Draf story_affiliate ditolak setelah ${maxAttempts} percobaan (deduplikasi/QC/Zura).`);

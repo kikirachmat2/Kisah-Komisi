@@ -8,6 +8,35 @@
 const _cooldowns = new Map();
 let _geminiCursor = 0;
 let _groqCursor = 0;
+let _dailyCallDate = '';
+let _dailyCallCount = 0;
+
+function consumeDailyLlmBudget(limit = Number(process.env.MAX_DAILY_LLM_CALLS || 250)) {
+  const today = new Date().toISOString().slice(0, 10);
+  if (_dailyCallDate !== today) {
+    _dailyCallDate = today;
+    _dailyCallCount = 0;
+  }
+  if (_dailyCallCount >= limit) {
+    console.warn(`[llmPool] component=budget error=daily_llm_ceiling_reached count=${_dailyCallCount} limit=${limit} next_auto_action=skip_llm`);
+    return false;
+  }
+  _dailyCallCount += 1;
+  return true;
+}
+
+const VERIFIED_GEMINI_MODELS = () => [
+  process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+  'gemini-3.7-flash',
+  'gemini-3.1-flash-lite',
+  'gemini-flash-latest',
+];
+
+const VERIFIED_GROQ_MODELS = () => [
+  'openai/gpt-oss-120b',
+  process.env.GROQ_MODEL || 'qwen/qwen3.8-27b',
+  'openai/gpt-oss-20b',
+];
 
 function collectNumberedKeys(prefix, multiEnv, maxSlots = 10) {
   const out = [];
@@ -44,6 +73,8 @@ function _resetCooldownsForTest() {
   _cooldowns.clear();
   _geminiCursor = 0;
   _groqCursor = 0;
+  _dailyCallDate = '';
+  _dailyCallCount = 0;
 }
 
 function tripCooldown(bucket, status) {
@@ -67,8 +98,9 @@ function orderedIndices(provider, n) {
 }
 
 async function _callGeminiRR(prompt, opts = {}) {
+  if (!consumeDailyLlmBudget()) return null;
   const keys = collectNumberedKeys('GEMINI_API_KEY', 'GEMINI_API_KEYS');
-  const models = opts.models || [process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite', 'gemini-2.5-flash'];
+  const models = opts.models || VERIFIED_GEMINI_MODELS();
   const temp = opts.temperature ?? 0.7;
   const maxTokens = opts.maxTokens ?? 2048;
   const jsonMode = Boolean(opts.jsonMode);
@@ -78,7 +110,6 @@ async function _callGeminiRR(prompt, opts = {}) {
     if (isOnCooldown(bucket)) continue;
     for (const model of models) {
       if (isOnCooldown(`model:${model}`) || isOnCooldown(`${bucket}:${model}`)) continue;
-      if (isOnCooldown(`model:${model}`)) continue;
       try {
         const genCfg = { maxOutputTokens: maxTokens, temperature: temp };
         if (jsonMode) genCfg.responseMimeType = 'application/json';
@@ -97,20 +128,20 @@ async function _callGeminiRR(prompt, opts = {}) {
           const parts = candidate?.content?.parts || [];
           const text = parts.filter(p => !p.thought && p.text).map(p => p.text).join('').trim();
           if (text) return { text: stripThinkAndFences(text), provider: `Gemini (${model}, key#${idx + 1})` };
-          tripCooldown(bucket, 500);
-        } else if (res.status === 404) {
+          tripCooldown(`${bucket}:${model}`, 500);
+        } else if (res.status === 404 || res.status === 400) {
           tripCooldown(`model:${model}`, res.status);
-        } else if (res.status === 400) {
-          tripCooldown(bucket, 400);
-        } else if (res.status === 401 || res.status === 402 || res.status === 403 || res.status === 429) {
+        } else if (res.status === 429) {
+          tripCooldown(`${bucket}:${model}`, 429);
+        } else if (res.status === 401 || res.status === 402 || res.status === 403) {
           tripCooldown(bucket, res.status);
           break;
         } else {
-          tripCooldown(bucket, res.status);
+          tripCooldown(`${bucket}:${model}`, res.status);
         }
       } catch (err) {
         console.warn(`[llmPool] component=gemini bucket=${bucket} model=${model} error=${err.message}`);
-        tripCooldown(bucket, 500);
+        tripCooldown(`${bucket}:${model}`, 500);
       }
     }
   }
@@ -118,8 +149,9 @@ async function _callGeminiRR(prompt, opts = {}) {
 }
 
 async function _callGroqRR(prompt, opts = {}) {
+  if (!consumeDailyLlmBudget()) return null;
   const keys = collectNumberedKeys('GROQ_API_KEY', 'GROQ_API_KEYS');
-  const models = opts.groqModels || ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile', 'openai/gpt-oss-20b'];
+  const models = opts.groqModels || VERIFIED_GROQ_MODELS();
   const temp = opts.temperature ?? 0.7;
   const jsonMode = Boolean(opts.jsonMode);
 
@@ -132,30 +164,39 @@ async function _callGroqRR(prompt, opts = {}) {
         const body = { model, messages: [{ role: 'user', content: prompt }], temperature: temp };
         if (jsonMode) body.response_format = { type: 'json_object' };
         if (model.includes('qwen')) body.reasoning_effort = 'none';
-        const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        let res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
           method: 'POST',
           headers: { 'Authorization': `Bearer ${keys[idx]}`, 'Content-Type': 'application/json' },
           signal: AbortSignal.timeout(opts.timeoutMs || 12000),
           body: JSON.stringify(body),
         });
+        if (res.status === 400 && jsonMode && body.response_format) {
+          delete body.response_format;
+          res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${keys[idx]}`, 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(opts.timeoutMs || 12000),
+            body: JSON.stringify(body),
+          });
+        }
         if (res.ok) {
           const data = await res.json();
           const text = stripThinkAndFences(data.choices?.[0]?.message?.content || '');
           if (text) return { text, provider: `Groq (${model}, key#${idx + 1})` };
-          tripCooldown(bucket, 500);
-        } else if (res.status === 404) {
-          tripCooldown(`model:${model}`, 404);
+          tripCooldown(`${bucket}:${model}`, 500);
+        } else if (res.status === 404 || res.status === 400) {
+          tripCooldown(`model:${model}`, res.status);
         } else if (res.status === 429) {
           tripCooldown(`${bucket}:${model}`, 429);
         } else if (res.status === 401 || res.status === 402 || res.status === 403) {
           tripCooldown(bucket, res.status);
           break;
         } else {
-          tripCooldown(bucket, res.status);
+          tripCooldown(`${bucket}:${model}`, res.status);
         }
       } catch (err) {
         console.warn(`[llmPool] component=groq bucket=${bucket} model=${model} error=${err.message}`);
-        tripCooldown(bucket, 500);
+        tripCooldown(`${bucket}:${model}`, 500);
       }
     }
   }
@@ -195,14 +236,14 @@ async function _callOpenRouterFree(prompt, opts = {}) {
 }
 
 async function callSmartText(prompt, opts = {}) {
-  return (await _callGeminiRR(prompt, { ...opts, models: [process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite', 'gemini-2.5-flash'] }))
-    || (await _callGroqRR(prompt, { ...opts, groqModels: ['openai/gpt-oss-120b', 'llama-3.3-70b-versatile'] }))
+  return (await _callGeminiRR(prompt, { ...opts, models: VERIFIED_GEMINI_MODELS() }))
+    || (await _callGroqRR(prompt, { ...opts, groqModels: VERIFIED_GROQ_MODELS() }))
     || (await _callOpenRouterFree(prompt, opts));
 }
 
 async function callFastText(prompt, opts = {}) {
-  return (await _callGroqRR(prompt, { ...opts, groqModels: ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'] }))
-    || (await _callGeminiRR(prompt, { ...opts, models: [process.env.GEMINI_MODEL || 'gemini-2.5-flash-lite', 'gemini-2.5-flash'] }))
+  return (await _callGroqRR(prompt, { ...opts, groqModels: VERIFIED_GROQ_MODELS() }))
+    || (await _callGeminiRR(prompt, { ...opts, models: VERIFIED_GEMINI_MODELS() }))
     || (await _callOpenRouterFree(prompt, opts));
 }
 
@@ -249,6 +290,7 @@ function isTruncatedOrIncomplete(text) {
 }
 
 module.exports = {
+  consumeDailyLlmBudget,
   collectNumberedKeys,
   callSmartText,
   callFastText,

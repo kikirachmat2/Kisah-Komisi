@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const db = require('./database');
-const { getAccountInsights, getMediaInsights, getActiveAccessToken } = require('./threads');
+const { getAccountInsights, getMediaInsights, getActiveAccessToken, metaFetch } = require('./threads');
 const { TOPICS } = require('./aiStory');
 const { reportStoryOutcome } = require('./zuraGatekeeper');
 
@@ -16,10 +16,10 @@ const SELF_USERNAME = (process.env.THREADS_USERNAME || 'kikipunyacerita').toLowe
  */
 async function countRealReplies(mediaId, token) {
   try {
-    const res = await fetch(`https://graph.threads.net/v1.0/${mediaId}/conversation?fields=username`, {
+    const res = await metaFetch(`https://graph.threads.net/v1.0/${mediaId}/conversation?fields=username`, {
       headers: { 'Authorization': `Bearer ${token}` },
       signal: AbortSignal.timeout(10000)
-    });
+    }, 'countRealReplies');
     if (!res.ok) return null;
     const json = await res.json();
     if (!Array.isArray(json.data)) return null;

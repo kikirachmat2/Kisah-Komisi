@@ -96,24 +96,30 @@ async function critiqueAndHumanize(draftText = '', recentTexts = [], context = {
   if (slop.isSlop || similarity.duplicate || risk.riskScore >= 7) {
     const apiKey = (process.env.GEMINI_API_KEY || '').split(',')[0].trim();
     if (apiKey && typeof fetch === 'function') {
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: `Rewrite naturally in Indonesian without AI clichés or hard-sell tone. Keep it concise:\n\n${text}` }] }],
-            }),
+      const models = ['gemini-3.5-flash-lite', 'gemini-3.7-flash', 'gemini-flash-latest'];
+      for (const model of models) {
+        try {
+          const res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+              signal: AbortSignal.timeout(10000),
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: `Rewrite naturally in Indonesian without AI clichés or hard-sell tone. Keep it concise:\n\n${text}` }] }],
+              }),
+            }
+          );
+          if (!res.ok) continue;
+          const data = await res.json();
+          const out = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+          if (out) {
+            text = out;
+            rewritten = true;
+            break;
           }
-        );
-        const data = await res.json();
-        const out = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-        if (out) {
-          text = out;
-          rewritten = true;
-        }
-      } catch (_) {}
+        } catch (_) {}
+      }
     }
     if (!rewritten) {
       text = text.replace(/di era digital|mari kita bahas|sebagai kesimpulan|tidak dapat dipungkiri/gi, '').replace(/\s{2,}/g, ' ').trim();
