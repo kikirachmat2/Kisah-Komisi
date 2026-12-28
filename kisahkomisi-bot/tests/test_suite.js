@@ -172,8 +172,8 @@ async function runTests() {
   assert.strictEqual(isCommentSafe('Relate banget sama ceritanya, gue juga pernah ngalamin'), true, 'Should accept genuine comment');
 
   const leakedReply = sanitizeReply('Sebagai model AI yang cerdas, saya menyarankan...');
-  assert(!leakedReply.toLowerCase().includes('ai') && !leakedReply.toLowerCase().includes('model'), 'Sanitizer must strip AI identity leaks');
-  console.log('  ✓ Leaked reply sanitized to:', leakedReply);
+  assert.strictEqual(leakedReply, null, 'Sanitizer must fail-closed (return null) on AI identity leaks');
+  console.log('  ✓ Leaked reply rejected (null) as expected');
   console.log('  ✓ What-If Safety & Prompt Injection Guardrails: 100% Protected');
 
   // TEST 10: What-If Topic Tag & Fiction Pre-Publish Sanitization
@@ -219,11 +219,10 @@ async function runTests() {
   assert(freakSample1.toLowerCase().includes('relate banget'), 'Core human reaction must be preserved');
   console.log('  ✓ Freak interview stripped cleanly:', freakSample1);
 
-  // 2. Uji jika seluruh input adalah pertanyaan survei bot
+  // 2. Uji jika seluruh input adalah pertanyaan survei bot (fail-closed -> null)
   const freakSample2 = sanitizeReply('Menurut lu gimana solusinya?');
-  assert(!freakSample2.includes('?'), 'Pure interrogative converted to natural statement without ?');
-  assert(freakSample2.length > 5, 'Fallback reaction must be meaningful');
-  console.log('  ✓ Pure interview converted to spontaneous reaction:', freakSample2);
+  assert.strictEqual(freakSample2, null, 'Pure interrogative must be rejected cleanly (fail-closed)');
+  console.log('  ✓ Pure interview rejected cleanly (null)');
 
   // 3. Uji penghapusan emoji melodramatis / bot
   const emojiSample = sanitizeReply('Sedih banget liatnya 😭🥺🙏 haha');

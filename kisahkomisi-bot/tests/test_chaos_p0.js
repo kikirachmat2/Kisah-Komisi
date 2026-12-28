@@ -54,9 +54,13 @@ function testAutoReplyProductInquiryAndHumanizeBeforeSanitize() {
   assert(ar.includes("if (archetype === 'PRODUCT_INQUIRY') score += 16;"), 'Must prioritize PRODUCT_INQUIRY with score += 16');
   assert(ar.includes("case 'PRODUCT_INQUIRY':"), 'Must guide PRODUCT_INQUIRY to jualan-gue.vercel.app');
   assert(ar.includes('hc.critiqueAndHumanize(draftReply'), 'Must run humanizerCritic before Zura & final sanitizeReply');
-  const { isCommentSafe } = require('../src/autoReplyEngine');
+  const { isCommentSafe, sanitizeReply } = require('../src/autoReplyEngine');
   assert.strictEqual(isCommentSafe('Dasar tolol goblok'), false, 'Toxic slurs must be blocked');
   assert.strictEqual(isCommentSafe('Sumpah relate banget cerita ini, nyesek abis!'), true, 'Safe comment allowed');
+  // Warm buyer PRODUCT_INQUIRY may mention bio catalog; regular replies must block it!
+  assert(sanitizeReply('cek katalog di jualan-gue.vercel.app aja kak', [], { allowBioCatalog: true }), 'PRODUCT_INQUIRY must allow bio catalog');
+  assert.strictEqual(sanitizeReply('cek katalog di jualan-gue.vercel.app aja kak', []), null, 'Regular reply must block bio catalog');
+  assert.strictEqual(sanitizeReply('beli di shopee aja kak', [], { allowBioCatalog: true }), null, 'Must ALWAYS block raw shopee links');
 }
 
 function testLlmPoolVerifiedModelsAndLogging() {
@@ -71,6 +75,7 @@ function testLlmPoolVerifiedModelsAndLogging() {
   assert(lp.includes('gemini-3.5-flash-lite') && lp.includes('gemini-3.7-flash'), 'Must use live Gemini 3.5/3.7 models');
   assert(lp.includes('openai/gpt-oss-120b') && lp.includes('qwen/qwen3.8-27b'), 'Must use live Groq models');
   assert(lp.includes('consumeDailyLlmBudget'), 'Must enforce daily LLM call ceiling');
+  assert(lp.includes('_callZuraLocalBroker'), 'llmPool must fallback to ZuraLocalBroker');
   assert(lp.includes('component=gemini') && lp.includes('component=groq'), 'Must log structured LLM errors');
   assert(!hc.includes('?key='), 'humanizerCritic must NOT leak API key in URL query');
   assert(th.includes('async function metaFetch(') && th.includes('minAgeDays'), 'threads.js must route via metaFetch and enforce token age guard');

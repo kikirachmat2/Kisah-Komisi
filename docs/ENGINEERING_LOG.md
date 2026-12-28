@@ -50,3 +50,13 @@ Persistent technical memory for `@kikipunyacerita` content engine, deterministic
 - **Fix/Change**: Restored live Dec 2026 Gemini/Groq models + daily LLM call ceiling (`MAX_DAILY_LLM_CALLS=250`) + per-model 400/404 cooldown + Groq 400 `response_format` retry; moved Gemini auth to header; routed all Threads API fetches through `metaFetch()` with 429/code breaker + `minAgeDays` token refresh guard; fixed `slotDisabled = maxPostsPerDay <= 1 && slotConf.slotNumber !== 3`; unified `story_affiliate` to 1 Zura QC pass.
 - **Verification Proof**: `node --check`, `test_chaos_p0.js`, `test_vera_unfreeze.js`, `test_suite.js`, SG2 git clean sync (`origin/main`) & live `kisahkomisi-bot.service` active.
 - **Next-Level Upgrade Proposal**: Mirror refreshed Threads token atomically to `/etc/zura/secrets.env` or shared bus metadata so external health watchers never read stale `.env` token age.
+
+## 2026-12-29 | Wave 3 | Unblock `PRODUCT_INQUIRY` Buyer Funnel, Zura Broker Fallback & Test 9 Fix
+- **Files**: `kisahkomisi-bot/src/autoReplyEngine.js`, `src/llmPool.js`, `tests/test_suite.js`, `tests/test_chaos_p0.js`
+- **Root Cause & Logic Trace**:
+  1. `autoReplyEngine.js` instructed the LLM to direct warm buyers (`PRODUCT_INQUIRY`) to `jualan-gue.vercel.app`, then `sanitizeReply()` unconditionally rejected `jualan-gue`/`cek bio`/`link bio` — silently killing conversion replies.
+  2. `llmPool.js` lacked fallback to `ZuraLocalBroker` (`http://127.0.0.1:8787/v1/llm/complete`).
+  3. `tests/test_suite.js:175` failed because it called `.toLowerCase()` on `null` returned by fail-closed `sanitizeReply()` on AI-identity leaks.
+- **Fix/Change**: Added `opts.allowBioCatalog` to `sanitizeReply()` (enabled strictly for `archetype === 'PRODUCT_INQUIRY'`, while keeping raw `shopee`/`https://`/`wa.me`/`t.me` permanently blocked); wired `_callZuraLocalBroker()` into `callSmartText`/`callFastText`; fixed Test 9 assertion to expect `null`.
+- **Verification Proof**: `node --check`, `test_chaos_p0.js`, `test_vera_unfreeze.js`, full `test_suite.js` (100% PASS), SG2 pull & live `kisahkomisi-bot.service` active.
+- **Next-Level Upgrade Proposal**: Add soft non-spam bio-pointer test on `growthEngine.js` once post views pass 100 (instead of starving affiliate slots completely at `< 500` views).

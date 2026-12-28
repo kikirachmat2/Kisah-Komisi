@@ -235,15 +235,43 @@ async function _callOpenRouterFree(prompt, opts = {}) {
   return null;
 }
 
+async function _callZuraLocalBroker(prompt, opts = {}) {
+  if (!consumeDailyLlmBudget()) return null;
+  const brokerUrl = (process.env.ZURA_BROKER_URL || 'http://127.0.0.1:8787').replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${brokerUrl}/v1/llm/complete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(opts.timeoutMs || 12000),
+      body: JSON.stringify({
+        messages: [{ role: 'user', content: prompt }],
+        lane: opts.lane || 'REFLEX',
+        temperature: opts.temperature ?? 0.7,
+        max_tokens: opts.maxTokens ?? 1200,
+        json_mode: Boolean(opts.jsonMode),
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const text = stripThinkAndFences(data?.content || '');
+    if (text) return { text, provider: `ZuraBroker (${data.provider || 'pool'}/${data.model || 'auto'})` };
+  } catch (err) {
+    console.warn(`[llmPool] component=zura_broker error=${err.message}`);
+  }
+  return null;
+}
+
 async function callSmartText(prompt, opts = {}) {
   return (await _callGeminiRR(prompt, { ...opts, models: VERIFIED_GEMINI_MODELS() }))
     || (await _callGroqRR(prompt, { ...opts, groqModels: VERIFIED_GROQ_MODELS() }))
+    || (await _callZuraLocalBroker(prompt, { ...opts, lane: 'STRATEGIST' }))
     || (await _callOpenRouterFree(prompt, opts));
 }
 
 async function callFastText(prompt, opts = {}) {
   return (await _callGroqRR(prompt, { ...opts, groqModels: VERIFIED_GROQ_MODELS() }))
     || (await _callGeminiRR(prompt, { ...opts, models: VERIFIED_GEMINI_MODELS() }))
+    || (await _callZuraLocalBroker(prompt, { ...opts, lane: 'REFLEX' }))
     || (await _callOpenRouterFree(prompt, opts));
 }
 

@@ -95,8 +95,9 @@ function isAskingAboutBot(text) {
  * Filter ketat: Menjamin balasan 100% manusia asli, zero jualan/URL,
  * zero pertanyaan wawancara, dan bebas pengulangan pembuka.
  */
-function sanitizeReply(text, recentReplies = []) {
+function sanitizeReply(text, recentReplies = [], opts = {}) {
   if (!text) return null;
+  const allowBioCatalog = Boolean(opts && opts.allowBioCatalog);
   let clean = String(text)
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
     .replace(/<think>[\s\S]*$/gi, '')
@@ -118,8 +119,11 @@ function sanitizeReply(text, recentReplies = []) {
     /prompt (saya|anda)/i,
     /\bfiksi\b/i,
     /\bfiktif\b/i,
-    /(https?:\/\/|jualan-gue|shopee|cek\s*bio|link\s*bio|keranjang\s*kuning)/i
+    /(https?:\/\/|shopee|keranjang\s*kuning|wa\.me|t\.me)/i,
   ];
+  if (!allowBioCatalog) {
+    forbiddenPatterns.push(/(jualan-gue|cek\s*bio|link\s*bio)/i);
+  }
 
   for (const pat of forbiddenPatterns) {
     if (pat.test(clean)) {
@@ -259,7 +263,7 @@ ATURAN MUTLAK:
 
   const aiRes = await callFastText(prompt, { temperature: 0.7, maxTokens: 1024, timeoutMs: 10000 });
   if (aiRes && aiRes.text) {
-    const reply = sanitizeReply(aiRes.text, recentReplies);
+    const reply = sanitizeReply(aiRes.text, recentReplies, { allowBioCatalog: archetype === 'PRODUCT_INQUIRY' });
     if (reply && reply.length >= 10 && reply.split(/\s+/).length >= 3) {
       return reply;
     }
@@ -457,7 +461,7 @@ async function runAutoEngagementScan(userId) {
           draftReply: humanizedDraft
         });
         if (zuraApproved) {
-          const finalClean = sanitizeReply(zuraApproved, recentReplies);
+          const finalClean = sanitizeReply(zuraApproved, recentReplies, { allowBioCatalog: archetype === 'PRODUCT_INQUIRY' });
           if (finalClean) {
             replyText = finalClean;
             break;
