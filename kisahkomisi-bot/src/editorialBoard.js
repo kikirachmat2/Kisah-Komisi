@@ -517,17 +517,48 @@ async function produceCuratedStory(options = null) {
         replySlide = `Buat yang nanya kemarin pakai apa, ini yang kupakai: ${pUrl}`;
       }
 
-      return {
+      const cleanNoShopee = (s) => String(s || '').replace(/https?:\/\/(?:s\.shopee\.co\.id|shope\.ee|shopee\.co\.id)\S*/gi, '').replace(/\s{2,}/g, ' ').trim();
+      const safeRoot = cleanNoShopee(rootSlide).slice(0, 220);
+      const safeReply = cleanNoShopee(replySlide || `Buat yang nyari "${pName}", detail lengkapnya udah kutaruh di web katalog bio (jualan-gue.vercel.app).`);
+      const finalReply = safeReply.includes('jualan-gue.vercel.app')
+        ? safeReply
+        : `${safeReply} (detail di jualan-gue.vercel.app)`.trim();
+
+      const draftMicro = {
         title: `${pName} (Micro Affiliate)`,
         topic: pName,
         format_type: 'micro_affiliate',
         product_name: pName,
         product_url: pUrl,
         topic_tag: product.category || 'rekomendasi',
-        slides: [rootSlide, replySlide],
-        qcScore: 9.0,
-        qcNotes: '[MicroAffiliate] 1-slide organic root (no URL) + 1 reply with product_url.',
+        slides: [safeRoot, finalReply],
       };
+
+      const dedupMicro = checkContentDeduplication(draftMicro, recentStories);
+      if (dedupMicro.passed) {
+        const zuraMicro = await consultZuraForStory({
+          topic: draftMicro.topic,
+          formatType: 'micro_affiliate',
+          productName: pName,
+          productUrl: pUrl,
+          slides: draftMicro.slides,
+          city: '',
+        });
+        if (zuraMicro && zuraMicro.isApproved !== false) {
+          const zSlides = (Array.isArray(zuraMicro.slides) && zuraMicro.slides.length > 0)
+            ? zuraMicro.slides.map(cleanNoShopee).filter(Boolean)
+            : draftMicro.slides;
+          return {
+            ...draftMicro,
+            slides: zSlides,
+            qcScore: 9.2,
+            qcNotes: `[MicroAffiliate + Zura] Bio catalog funnel (zero raw Shopee URL in body). ${zuraMicro.notes || ''}`.trim(),
+          };
+        }
+        console.warn('[EditorialBoard] micro_affiliate diveto oleh Zura, fallback ke hot_take.');
+      } else {
+        console.warn('[EditorialBoard] micro_affiliate ditolak dedup:', dedupMicro.reason);
+      }
     }
     // Fallback ke hot_take jika product_bank kosong
     formatType = 'hot_take';

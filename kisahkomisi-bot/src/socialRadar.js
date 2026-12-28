@@ -203,8 +203,8 @@ function triggerZuraLiveScrapeOnDemand() {
     }
 
     const os = require('os');
-    if (os.freemem() < 360 * 1024 * 1024) {
-      console.warn('[SocialRadar] RAM free < 360MB; lewati Chromium on-demand & pakai Google Trends ID.');
+    if (os.freemem() < 180 * 1024 * 1024) {
+      console.warn('[SocialRadar] RAM free < 180MB; lewati Chromium on-demand & pakai Google Trends ID.');
       return resolve({ status: 'skipped', reason: 'low_ram_guard' });
     }
     console.log('[SocialRadar] 🌐 Memanggil Zura Smart Browser (--mode threads-viral) untuk scraping live Threads online...');

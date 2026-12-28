@@ -1620,27 +1620,6 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJ
     return;
   }
 
-  // RANDOM JITTER MANUSIAWI (10 s/d 30 menit: 600.000 - 1.800.000 ms)
-  // Menghindari footprint posting kaku/robotik pada detik :00 agar aman dari deteksi algoritma Meta
-  let jitterSec = 0;
-  let jitterMin = "0.0";
-  if (!skipJitter) {
-    const jitterMs = Math.floor(Math.random() * (1800000 - 600000 + 1)) + 600000;
-    jitterSec = Math.round(jitterMs / 1000);
-    jitterMin = (jitterMs / 60000).toFixed(1);
-    console.log(`[Scheduler] Random jitter manusiawi aktif untuk ${label}: menunggu ${jitterMin} menit (${jitterSec} detik)...`);
-    await new Promise(r => setTimeout(r, jitterMs));
-  } else {
-    console.log(`[Scheduler] Catch-up mode: skip jitter untuk ${label}, eksekusi langsung.`);
-  }
-
-  // Cek kembali veto pasca-jitter (siapa tahu owner veto saat jitter berjalan)
-  if (db.getSetting(vetoKey) === 'vetoed') {
-    console.log(`[Scheduler] Slot ${label} (${slotTime}) diveto saat masa jitter.`);
-    await sendAdminAlert(`🛑 *[VETO DIPROSES]* Slot tayang *${label}* dibatalkan sesuai veto owner.`);
-    return;
-  }
-
   // Tunggu jika ada proses posting lain sedang berjalan (maksimal 5 kali x 15 detik)
   let waitAttempts = 0;
   while (isPostingInProgress && waitAttempts < 5) {
@@ -1653,8 +1632,28 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJ
     return;
   }
 
+  // Acquire publish lock BEFORE jitter sleep so QuotaCatchUp / /post_sekarang cannot collide
   isPostingInProgress = true;
   try {
+    // RANDOM JITTER MANUSIAWI (10 s/d 30 menit: 600.000 - 1.800.000 ms)
+    let jitterSec = 0;
+    let jitterMin = "0.0";
+    if (!skipJitter) {
+      const jitterMs = Math.floor(Math.random() * (1800000 - 600000 + 1)) + 600000;
+      jitterSec = Math.round(jitterMs / 1000);
+      jitterMin = (jitterMs / 60000).toFixed(1);
+      console.log(`[Scheduler] Random jitter manusiawi aktif untuk ${label}: menunggu ${jitterMin} menit (${jitterSec} detik)...`);
+      await new Promise(r => setTimeout(r, jitterMs));
+    } else {
+      console.log(`[Scheduler] Catch-up mode: skip jitter untuk ${label}, eksekusi langsung.`);
+    }
+
+    // Cek kembali veto pasca-jitter (siapa tahu owner veto saat jitter berjalan)
+    if (db.getSetting(vetoKey) === 'vetoed') {
+      console.log(`[Scheduler] Slot ${label} (${slotTime}) diveto saat masa jitter.`);
+      await sendAdminAlert(`🛑 *[VETO DIPROSES]* Slot tayang *${label}* dibatalkan sesuai veto owner.`);
+      return;
+    }
 
     const userId = process.env.THREADS_USER_ID;
     const token = getActiveAccessToken();
@@ -1804,15 +1803,21 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJ
             slides: publishSlides,
             targetCharMax: 320,
           });
-          const zSlides = (zuraVerdict && (zuraVerdict.sanitized_slides || zuraVerdict.rewritten_slides)) || null;
+          const zApproved = zuraVerdict
+            ? (zuraVerdict.isApproved !== undefined ? zuraVerdict.isApproved : zuraVerdict.is_approved)
+            : null;
+          const zSlides = (zuraVerdict && (zuraVerdict.slides || zuraVerdict.sanitized_slides || zuraVerdict.rewritten_slides)) || null;
           if (Array.isArray(zSlides) && zSlides.length > 0 && String(zSlides[0] || '').trim().length >= 15) {
             publishSlides = zSlides.map(s => String(s || '').trim()).filter(Boolean);
             firstSlide = publishSlides[0] || firstSlide;
           }
           const slopNow = humanizerCritic.detectSlop(firstSlide);
-          if ((!zuraVerdict || zuraVerdict.is_approved !== false) && !slopNow.isSlop && firstSlide.length >= 25) {
+          if (zuraVerdict && zApproved !== false && !slopNow.isSlop && firstSlide.length >= 25) {
             zuraPreviewPassed = true;
             break;
+          }
+          if (zuraVerdict && zApproved === false) {
+            console.warn(`[ZuraPreview Attempt ${attempt}/3] Vetoed by Zura: ${zuraVerdict.notes || zuraVerdict.reason || 'rejected'}`);
           }
         } catch (prevErr) {
           console.warn(`[ZuraPreview Attempt ${attempt}/3] Warning:`, prevErr.message);
@@ -1834,6 +1839,12 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJ
             }
           } catch (_) {}
         }
+      }
+
+      if (!zuraPreviewPassed) {
+        console.error(`[Scheduler] ⛔ Slot ${label} DIBATALKAN (fail-closed): gagal lolos Zura Preview/Slop Gate dalam ${previewAttempts} percobaan.`);
+        await sendAdminAlert(`⛔ *[Zura Veto Fail-Closed]* Slot *${label}* ditahan setelah ${previewAttempts} percobaan karena tidak lolos QC Zura.`);
+        return;
       }
 
       if (typeof humanizerCritic.deterministicCleanDraft === 'function') {

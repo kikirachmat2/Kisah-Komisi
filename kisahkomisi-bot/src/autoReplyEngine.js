@@ -205,6 +205,9 @@ async function generateEngagementReply(storyTitle, netizenComment, authorUsernam
 
   let archetypeGuideline = '';
   switch (archetype) {
+    case 'PRODUCT_INQUIRY':
+      archetypeGuideline = 'Netizen nanya produk/link. Jawab nama barang yang relevan dan arahkan singkat ke web katalog bio jualan-gue.vercel.app (TANPA URL Shopee mentah, nada santai bukan CS).';
+      break;
     case 'AFFILIATE_CRITIC':
       archetypeGuideline = 'Netizen nyindir soal jualan/promo. Balas cuek santai tanpa defensif dan tanpa promosi link apa pun.';
       break;
@@ -392,13 +395,14 @@ async function runAutoEngagementScan(userId) {
         }
 
         const archetype = detectCommentArchetype(textTrim);
-        if (archetype === 'BOT_ACCUSATION' || archetype === 'PRODUCT_INQUIRY') {
+        if (archetype === 'BOT_ACCUSATION') {
           if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: `ignored_${archetype.toLowerCase()}` });
           continue;
         }
 
         let score = 0;
-        if (archetype === 'AUDITOR_EXPENSE') score += 15;
+        if (archetype === 'PRODUCT_INQUIRY') score += 16;
+        else if (archetype === 'AUDITOR_EXPENSE') score += 15;
         else if (archetype === 'CURHAT_SHARING') score += 14;
         else if (archetype === 'SOCIAL_DILEMMA') score += 12;
         else if (archetype === 'ASK_LOCATION') score += 10;
@@ -434,16 +438,23 @@ async function runAutoEngagementScan(userId) {
       } catch (e) {}
 
       let replyText = null;
+      const hc = require('./humanizerCritic');
       for (let attempt = 1; attempt <= 2; attempt++) {
         const draftReply = await generateEngagementReply(story.title, comment.text, comment.username, postContent, recentReplies);
         if (!draftReply) continue;
 
+        const hcRes = await hc.critiqueAndHumanize(draftReply, recentReplies, { coldStartMode: archetype !== 'PRODUCT_INQUIRY' });
+        if (hcRes && hcRes.blocked) {
+          console.warn(`[AutoReply] Blocked by humanizerCritic for @${comment.username}`);
+          continue;
+        }
+        const humanizedDraft = (hcRes && hcRes.text) ? hcRes.text : draftReply;
         const zuraApproved = await consultZuraForReply({
           postTitle: story.title,
           postContent,
           commenter: comment.username,
           commentText: comment.text,
-          draftReply
+          draftReply: humanizedDraft
         });
         if (zuraApproved) {
           const finalClean = sanitizeReply(zuraApproved, recentReplies);
@@ -462,9 +473,6 @@ async function runAutoEngagementScan(userId) {
 
       try {
         console.log(`[AutoReply] Menerbitkan balasan ke @${comment.username}: "${replyText}"`);
-        const hc = require('./humanizerCritic');
-        const hcRes = await hc.critiqueAndHumanize(replyText, [], { coldStartMode: true });
-        replyText = hcRes.text || replyText;
         const replyMediaId = await publishTextPost(userId, token, replyText, comment.id);
 
         db.logAutoReply({

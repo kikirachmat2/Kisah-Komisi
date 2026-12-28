@@ -629,6 +629,14 @@ function sanitizePunchline(punchline) {
  * Merakit teks postingan financial breakdown dengan kalkulasi matematika 100% presisi.
  * Menghitung Total Pengeluaran dan Sisa Tabungan dalam kode JavaScript (Zero Hallucination).
  */
+const JABODETABEK_OR_JOGJASOLO_RE = /\b(jakarta|jaksel|jakpus|jakbar|jaktim|jakut|bogor|depok|tangerang|bekasi|jabodetabek|yogyakarta|jogja|solo|surakarta)\b/i;
+
+function sanitizeGeoTransit(text, location = '') {
+  const s = String(text || '');
+  if (!s || JABODETABEK_OR_JOGJASOLO_RE.test(String(location || ''))) return s;
+  return s.replace(/\b(krl|commuter\s*line)\b/gi, 'ojol');
+}
+
 function buildFinancialBreakdownText({ incomeJt, location, items, punchline, headerStyle }) {
   const totalExpense = Number(items.reduce((sum, it) => sum + it.amountJt, 0).toFixed(2));
   const sisaJt = Number((incomeJt - totalExpense).toFixed(2));
@@ -642,23 +650,32 @@ function buildFinancialBreakdownText({ incomeJt, location, items, punchline, hea
     sisaLine = `defisit ${formatRupiahJt(Math.abs(sisaJt))} alias minus ditambal paylater.`;
   }
 
-  const safePunchline = sanitizePunchline(punchline);
+  const safePunchline = sanitizeGeoTransit(sanitizePunchline(punchline), location);
 
   const cleanHeader = String(headerStyle || '').replace(/^["']|["']$/g, '').replace(/[*_~`]/g, '').replace(/#\w+/g, '').trim();
   const shortLocation = String(location || 'Jakarta').replace(/\s*\(.*?\)\s*/g, '').trim() || 'Jakarta';
   const incomeLabel = incomeJt % 1 === 0 ? `${incomeJt} juta` : `${String(incomeJt).replace('.', ',')} juta`;
-  const header = cleanHeader.length >= 8 ? cleanHeader : `Gaji ${incomeLabel} di ${shortLocation}:`;
+  const header = cleanHeader.length >= 8 ? sanitizeGeoTransit(cleanHeader, shortLocation) : `Gaji ${incomeLabel} di ${shortLocation}:`;
 
-  const lines = [
-    header,
-    ...items.map(it => `• ${it.label}: ${formatRupiahJt(it.amountJt)}`),
-    sisaLine,
-    safePunchline
-  ];
+  const bulletLines = items.map(it => `• ${sanitizeGeoTransit(it.label, shortLocation)}: ${formatRupiahJt(it.amountJt)}`);
+  const assemble = (bullets, punch) => [header, ...bullets, sisaLine, punch].filter(Boolean).join('\n');
 
-  let fullText = lines.join('\n');
+  let fullText = assemble(bulletLines, safePunchline);
   if (fullText.length > 480) {
-    fullText = smartTrimComplete(fullText, 480);
+    // Protect sisaLine (math truth!) by trimming punchline first, then shortening item labels
+    let trimmedPunch = safePunchline;
+    const overheadWithoutPunch = assemble(bulletLines, '').length + 1;
+    const punchBudget = 480 - overheadWithoutPunch;
+    if (punchBudget >= 20) {
+      trimmedPunch = smartTrimComplete(safePunchline, punchBudget);
+    } else {
+      trimmedPunch = '';
+    }
+    fullText = assemble(bulletLines, trimmedPunch);
+    if (fullText.length > 480) {
+      const compactBullets = items.map(it => `• ${sanitizeGeoTransit(String(it.label || ''), shortLocation).slice(0, 18).trim()}: ${formatRupiahJt(it.amountJt)}`);
+      fullText = assemble(compactBullets, '');
+    }
   }
   return fullText;
 }
@@ -812,9 +829,10 @@ async function generateFinancialBreakdown(options = {}) {
   if (availableLocations.length === 0) availableLocations = ALL_LOCATIONS;
   const targetLocation = availableLocations[Math.floor(Math.random() * availableLocations.length)];
 
-  // 4. Pilih arketipe pekerja korporat
+  // 4. Pilih arketipe pekerja korporat (geo-accurate transit!)
+  const hasKrl = JABODETABEK_OR_JOGJASOLO_RE.test(targetLocation);
   const ARCHETYPES = [
-    { role: 'Fresh Grad / Junior Staff', focus: 'Survive masa probation, kos sepetak, makan warteg, KRL desak-desakan' },
+    { role: 'Fresh Grad / Junior Staff', focus: hasKrl ? 'Survive masa probation, kos sepetak, makan warteg, KRL desak-desakan' : 'Survive masa probation, kos sepetak, makan warteg, bensin motor/ojol harian' },
     { role: 'Staff 2-3 Tahun (Sandwich Gen)', focus: 'Kirim adik/ortu, cicilan motor, sisa tabungan receh' },
     { role: 'Anak Agensi / Start-up Hustler', focus: 'Lembur marathon, taksi ujan, coffee run harian, reimburse nombok' },
     { role: 'Tech / Hybrid Worker', focus: 'Listrik AC 24 jam, wifi kenceng, langganan cloud/tools, lifestyle creep' },

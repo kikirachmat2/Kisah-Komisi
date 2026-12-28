@@ -121,7 +121,7 @@ function invokeZuraCLI(mode, payload) {
       try {
         resolve(JSON.parse(rawOut));
       } catch (_) {
-        // Toleran jika ada warning log sebelum baris JSON terakhir
+        // Toleran jika ada warning log sebelum/sesudah blok JSON (single-line atau multi-line balanced)
         const lines = rawOut.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
         for (let i = lines.length - 1; i >= 0; i--) {
           if (lines[i].startsWith('{') && lines[i].endsWith('}')) {
@@ -129,6 +129,13 @@ function invokeZuraCLI(mode, payload) {
               return resolve(JSON.parse(lines[i]));
             } catch (_) {}
           }
+        }
+        const firstBrace = rawOut.indexOf('{');
+        const lastBrace = rawOut.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace > firstBrace) {
+          try {
+            return resolve(JSON.parse(rawOut.slice(firstBrace, lastBrace + 1)));
+          } catch (_) {}
         }
         console.warn(`[ZuraGatekeeper] Gagal parse output JSON Zura: ${rawOut.substring(0, 120)}...`);
         resolve(null);
