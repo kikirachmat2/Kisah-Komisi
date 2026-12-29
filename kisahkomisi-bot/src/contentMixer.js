@@ -1092,7 +1092,7 @@ Balas HANYA JSON VALID tanpa teks lain:
     slide = smartTrimComplete(slide, 380);
   }
 
-  // Soft-sell Slide 2 metadata ONLY when Zura's catalog_sync found an honest semantic bridge
+  // Soft-sell Slide 2 metadata: prefer Zura catalog_sync bridge, else contextual product fallback (Slide 1 stays 100% zero-link)
   const bridge = viralWave.monetization_bridge;
   let productName = null;
   let productUrl = null;
@@ -1105,6 +1105,12 @@ Balas HANYA JSON VALID tanpa teks lain:
           sub_id3: `wave_${viralWave.wave_id || 'live'}`
         })
       : bridge.affiliate_url;
+  } else if (typeof curateContextualProductMetadata === 'function') {
+    const ctxProd = curateContextualProductMetadata(`${sourceSnippet} ${slide}`, FORMAT_TYPES.WAVE_NATIVE);
+    if (ctxProd && ctxProd.product_name && ctxProd.product_url) {
+      productName = cleanProductName ? cleanProductName(ctxProd.product_name) : ctxProd.product_name;
+      productUrl = ctxProd.product_url;
+    }
   }
 
   return {

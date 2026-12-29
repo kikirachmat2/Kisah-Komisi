@@ -299,7 +299,8 @@ async function consultZuraForBump(bumpData) {
     views: Number(bumpData.views || 0),
     replies: Number(bumpData.replies || 0),
     product_name: bumpData.productName || '',
-    product_url: bumpData.productUrl || ''
+    product_url: bumpData.productUrl || '',
+    force_affiliate: Boolean(bumpData.forceAffiliate)
   };
 
   const verdict = await invokeZuraCLI('--bump', payload);
@@ -342,12 +343,70 @@ async function reportStoryOutcome(outcomeData) {
   }
 }
 
+function readCeoDirectivesForKisahKomisi(overridePath = null) {
+  const paths = [
+    overridePath,
+    process.env.ZURA_CEO_DIRECTIVES_PATH,
+    '/var/lib/lazarus-bus/zura-out/ceo_directives_live.json',
+    '/home/ubuntu/zura-core/data/ceo_directives_live.json',
+    path.join(__dirname, '../../../Personal AI/data/ceo_directives_live.json')
+  ].filter(Boolean);
+  for (const dp of paths) {
+    try {
+      if (!fs.existsSync(dp)) continue;
+      const doc = JSON.parse(fs.readFileSync(dp, 'utf8'));
+      if (!doc || typeof doc !== 'object') continue;
+      const ts = Number(doc.ts || 0);
+      const depts = doc.departments && typeof doc.departments === 'object' ? doc.departments : {};
+      const dirs = doc.directives && typeof doc.directives === 'object' ? doc.directives : {};
+      const merged = {};
+      for (const layer of [dirs.all, dirs.second_account, dirs.vera, dirs.kisahkomisi, depts.kisahkomisi]) {
+        if (!layer || typeof layer !== 'object') continue;
+        const flat = layer.config_patch && typeof layer.config_patch === 'object'
+          ? { ...layer, ...layer.config_patch }
+          : layer;
+        Object.assign(merged, flat);
+      }
+      const ttlHours = Math.max(1, Math.min(72, Number(merged.ttl_hours || 48)));
+      if (ts > 0 && ((Date.now() / 1000) - ts) > ttlHours * 3600) {
+        return {};
+      }
+      const out = {};
+      const clampInt = (val, lo, hi) => {
+        const n = Number(val);
+        return Number.isFinite(n) ? Math.max(lo, Math.min(hi, Math.round(n))) : undefined;
+      };
+      const mp = clampInt(merged.max_daily_posts ?? merged.maxPostsPerDay, 1, 3);
+      if (mp !== undefined) out.maxPostsPerDay = mp;
+      const aq = clampInt(merged.affiliate_quota ?? merged.affiliateQuota, 1, 2);
+      if (aq !== undefined) out.affiliateQuota = aq;
+      const cad = clampInt(merged.micro_affiliate_cadence_days ?? merged.microAffiliateCadenceDays, 1, 5);
+      if (cad !== undefined) out.microAffiliateCadenceDays = cad;
+      const st = clampInt(merged.surge_threshold_views ?? merged.surgeThresholdViews, 20, 250);
+      if (st !== undefined) out.surgeThresholdViews = st;
+      const mb = clampInt(merged.min_bump_traction_views ?? merged.minBumpTractionViews, 8, 80);
+      if (mb !== undefined) out.minBumpTractionViews = mb;
+      if (typeof (merged.force_bio_catalog_bump ?? merged.forceBioCatalogBump) === 'boolean') {
+        out.forceBioCatalogBump = Boolean(merged.force_bio_catalog_bump ?? merged.forceBioCatalogBump);
+      }
+      if (typeof (merged.zero_topic_lock ?? merged.zeroTopicLock) === 'boolean') {
+        out.zeroTopicLock = Boolean(merged.zero_topic_lock ?? merged.zeroTopicLock);
+      }
+      return out;
+    } catch (_) {
+      return {};
+    }
+  }
+  return {};
+}
+
 module.exports = {
   consultZuraForStory,
   consultZuraForReply,
   consultZuraForBump,
   reportStoryOutcome,
   resolveZuraEnv,
+  readCeoDirectivesForKisahKomisi,
   isSystemPaused,
   startFleetHeartbeat,
   stopFleetHeartbeat

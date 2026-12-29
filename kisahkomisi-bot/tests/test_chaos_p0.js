@@ -88,11 +88,52 @@ function testLlmPoolVerifiedModelsAndLogging() {
   pool._resetCooldownsForTest();
 }
 
+function testWave4CeoDirectivesAndFunnelUnlock() {
+  const os = require('os');
+  const zg = require('../src/zuraGatekeeper');
+  const ge = require('../src/growthEngine');
+  const tb = fs.readFileSync(path.join(SRC, 'threadBumper.js'), 'utf8');
+  const arSrc = fs.readFileSync(path.join(SRC, 'autoReplyEngine.js'), 'utf8');
+  const { detectCommentArchetype } = require('../src/autoReplyEngine');
+
+  // 1. Fail-open + hard clamping + TTL expiry
+  const tmpFile = path.join(os.tmpdir(), `kk_dir_${Date.now()}.json`);
+  fs.writeFileSync(tmpFile, JSON.stringify({
+    ts: Date.now() / 1000,
+    departments: {
+      kisahkomisi: { max_daily_posts: 99, affiliate_quota: 99, micro_affiliate_cadence_days: 0, surge_threshold_views: 5, ttl_hours: 24 }
+    }
+  }));
+  const d = zg.readCeoDirectivesForKisahKomisi(tmpFile);
+  assert.strictEqual(d.maxPostsPerDay, 3);
+  assert.strictEqual(d.affiliateQuota, 2);
+  assert.strictEqual(d.microAffiliateCadenceDays, 1);
+  assert.strictEqual(d.surgeThresholdViews, 20);
+
+  fs.writeFileSync(tmpFile, JSON.stringify({ ts: 1000, departments: { kisahkomisi: { affiliate_quota: 2, ttl_hours: 12 } } }));
+  assert.deepStrictEqual(zg.readCeoDirectivesForKisahKomisi(tmpFile), {}, 'Expired directive must fail-open to {}');
+  fs.unlinkSync(tmpFile);
+
+  // 2. BASELINE unlocks Slot 3 bio-catalog anchor (no <500 views deadlock)
+  const aff = ge.getAdaptiveAffiliateStatus();
+  assert(aff.quota >= 1 && aff.allowedSlots.includes(3), `Expected Slot 3 anchor unlocked, got ${JSON.stringify(aff)}`);
+
+  // 3. Warm buyer short comments detected before length/spam-keyword drop
+  assert.strictEqual(detectCommentArchetype('beli dimana?'), 'PRODUCT_INQUIRY');
+  assert.strictEqual(detectCommentArchetype('ada link shopee kak?'), 'PRODUCT_INQUIRY');
+  assert.strictEqual(detectCommentArchetype('harganya brp?'), 'PRODUCT_INQUIRY');
+  assert(arSrc.includes('const isWarmBuyer = archetype === \'PRODUCT_INQUIRY\';'), 'Must evaluate archetype before low_effort check');
+
+  // 4. threadBumper accepts likes & forwards forceAffiliate
+  assert(tb.includes('forceAffiliate') && tb.includes('bumpLikes'), 'threadBumper must check likes and forward forceAffiliate');
+}
+
 testIndexZuraVetoAndLockBeforeJitter();
 testZuraGatekeeperBalancedJson();
 testMicroAffiliateZeroRawShopeeInBodyAndGated();
 testGeoTransitAndSisaLinePreserved();
 testAutoReplyProductInquiryAndHumanizeBeforeSanitize();
 testLlmPoolVerifiedModelsAndLogging();
-console.log('KISAH_KOMISI_CHAOS_P0_PASS: 6/6');
+testWave4CeoDirectivesAndFunnelUnlock();
+console.log('KISAH_KOMISI_CHAOS_P0_PASS: 7/7');
 process.exit(0);

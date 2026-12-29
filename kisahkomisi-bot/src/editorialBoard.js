@@ -490,7 +490,7 @@ async function produceCuratedStory(options = null) {
           `Buat 1 pasang copy Threads Indonesia yang sangat natural untuk produk "${pName}" (kategori: ${product.category || 'umum'}).\n` +
           `Aturan STRICT:\n` +
           `1. root_slide: maksimal 220 karakter, gaya cerita/opini/problem-solving santai khas Threads Indonesia, TANPA URL, TANPA kata jualan keras ("cek keranjang", "beli sekarang", "buruan checkout").\n` +
-          `2. reply_slide: 1 kalimat natural yang menyisipkan link ini persis apa adanya: ${pUrl}\n` +
+          `2. reply_slide: 1 kalimat santai problem-solver yang mengarahkan pembaca cek katalog bio jualan-gue.vercel.app (DILARANG URL Shopee mentah atau http/https).\n` +
           `Kembalikan JSON SAJA: {"root_slide": "...", "reply_slide": "..."}`
         );
         const llmRes = await callSmartJson(prompt);
@@ -498,9 +498,6 @@ async function produceCuratedStory(options = null) {
         if (parsed && typeof parsed.root_slide === 'string' && typeof parsed.reply_slide === 'string') {
           rootSlide = parsed.root_slide.replace(/https?:\/\/\S+/gi, '').trim().slice(0, 220);
           replySlide = parsed.reply_slide.trim();
-          if (!replySlide.includes(pUrl)) {
-            replySlide = `${replySlide} ${pUrl}`.trim();
-          }
         }
       } catch (err) {
         console.warn('[EditorialBoard] LLM micro_affiliate fallback:', err.message);
@@ -514,7 +511,7 @@ async function produceCuratedStory(options = null) {
         ];
         const idx = Math.floor(Math.random() * fallbacks.length);
         rootSlide = String(product.hook || fallbacks[idx]).replace(/https?:\/\/\S+/gi, '').trim().slice(0, 220);
-        replySlide = `Buat yang nanya kemarin pakai apa, ini yang kupakai: ${pUrl}`;
+        replySlide = `Buat yang nyari "${pName}", detail lengkapnya udah kutaruh di katalog bio jualan-gue.vercel.app.`;
       }
 
       const cleanNoShopee = (s) => String(s || '').replace(/https?:\/\/(?:s\.shopee\.co\.id|shope\.ee|shopee\.co\.id)\S*/gi, '').replace(/\s{2,}/g, ' ').trim();

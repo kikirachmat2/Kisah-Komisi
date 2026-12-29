@@ -60,3 +60,15 @@ Persistent technical memory for `@kikipunyacerita` content engine, deterministic
 - **Fix/Change**: Added `opts.allowBioCatalog` to `sanitizeReply()` (enabled strictly for `archetype === 'PRODUCT_INQUIRY'`, while keeping raw `shopee`/`https://`/`wa.me`/`t.me` permanently blocked); wired `_callZuraLocalBroker()` into `callSmartText`/`callFastText`; fixed Test 9 assertion to expect `null`.
 - **Verification Proof**: `node --check`, `test_chaos_p0.js`, `test_vera_unfreeze.js`, full `test_suite.js` (100% PASS), SG2 pull & live `kisahkomisi-bot.service` active.
 - **Next-Level Upgrade Proposal**: Add soft non-spam bio-pointer test on `growthEngine.js` once post views pass 100 (instead of starving affiliate slots completely at `< 500` views).
+
+## 2026-12-29 | Wave 4 Slice 3 | Unlock 0-Commission Deadlock + Zura CEO Directive Consumer
+- **Files**: `kisahkomisi-bot/src/zuraGatekeeper.js`, `src/growthEngine.js`, `src/index.js`, `src/editorialBoard.js`, `src/contentMixer.js`, `src/threadBumper.js`, `src/autoReplyEngine.js`, `tests/test_chaos_p0.js`
+- **Root Cause & Logic Trace**:
+  1. `growthEngine.js` locked `quota: 0, allowedSlots: []` at `<500` views (starving all affiliate hooks and contradicting Test 18).
+  2. `index.js` throttled `micro_affiliate` to `dayNum % 5 === 0`; `contentMixer.js` omitted fallback product metadata on `wave_native`; `editorialBoard.js` asked the LLM for raw Shopee URLs then stripped them.
+  3. `threadBumper.js` required `80` views & ignored `likes` and `forceAffiliate`.
+  4. `autoReplyEngine.js` ran `isCommentSafe` and `>=15 chars / >=4 words` checks BEFORE `detectCommentArchetype`, silently dropping warm buyers saying `"beli dimana?"` / `"ada link shopee kak?"`, and had a prompt contradiction at L259.
+  5. Zero consumer read `/var/lib/lazarus-bus/zura-out/ceo_directives_live.json`.
+- **Fix/Change**: Added fail-open TTL+clamped `readCeoDirectivesForKisahKomisi()` + forwarded `force_affiliate`; unlocked Slot 3 bio-catalog anchor at `BASELINE` (`quota: 1, allowedSlots: [3]`, Slide 1 100% zero-link per `STRATEGY_RULES.md` Rule 1); switched cadence default `5 -> 2` (or `1` via CEO directive); populated contextual product metadata on `wave_native`; taught `editorialBoard.js` native `jualan-gue.vercel.app` bio reply; lowered `threadBumper` threshold `80 -> 45`, accepted `likes >= 2`, forwarded `forceAffiliate`; triaged `PRODUCT_INQUIRY` before length/non-URL spam checks (5m minAge, still blocking real URLs/WA/toxic/injection) & fixed L259 contradiction.
+- **Verification Proof**: `node --check src/*.js`, `KISAH_KOMISI_CHAOS_P0_PASS: 7/7`, `KISAH_KOMISI_UNFREEZE_TESTS_PASSED`, SG2 pull & `kisahkomisi-bot.service` active.
+- **Next-Level Upgrade Proposal**: Track bio-catalog click-through events (`?sub_id=`) from `jualan-gue.vercel.app` back into `kisahkomisi.db` so Zura optimizes hooks by real CTR, not views alone.

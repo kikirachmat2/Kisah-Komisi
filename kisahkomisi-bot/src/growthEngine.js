@@ -723,6 +723,8 @@ async function generateInsightReportMarkdown() {
  */
 function getAdaptiveAffiliateStatus() {
   try {
+    const { readCeoDirectivesForKisahKomisi } = require('./zuraGatekeeper');
+    const ceoDir = typeof readCeoDirectivesForKisahKomisi === 'function' ? readCeoDirectivesForKisahKomisi() : {};
     const manualQuota = db.getSetting('MANUAL_AFFILIATE_QUOTA');
     if (manualQuota && ['1', '2', '3'].includes(String(manualQuota))) {
       const q = parseInt(manualQuota, 10);
@@ -743,47 +745,50 @@ function getAdaptiveAffiliateStatus() {
     const avgRecentViews = recentStories.length ? Math.round(recentStories.reduce((acc, s) => acc + Number(s.views || 0), 0) / recentStories.length) : 0;
     const maxRecentReplies = recentStories.length ? Math.max(...recentStories.map(s => Number(s.replies || 0))) : 0;
     const accountDailyViews = latestInsight ? Number(latestInsight.views || 0) : 0;
-
     const latestPost = recentStories[0] || null;
     const latestPostViews = latestPost ? Number(latestPost.views || 0) : 0;
-    const latestPostReplies = latestPost ? Number(latestPost.replies || 0) : 0;
+    const dirQuota = Number.isFinite(Number(ceoDir.affiliateQuota))
+      ? Math.max(1, Math.min(2, Math.round(Number(ceoDir.affiliateQuota))))
+      : null;
 
-    // TIER 3: VIRAL SURGE (Slot 2 & 3 diarahkan ke web katalog jualan-gue.vercel.app)
-    if (maxRecentViews >= 1000) {
+    // TIER 3: VIRAL SURGE (Slot 2 & 3 -> web katalog jualan-gue.vercel.app; Slot 1 selalu 100% organik)
+    if (maxRecentViews >= 800 || accountDailyViews >= 1000) {
+      const q = dirQuota || 2;
       return {
         tier: 'SURGE',
-        quota: 2,
-        allowedSlots: [2, 3],
-        reason: `Viral surge aktif! Postingan terbaru tembus >= 1.000 views (Max: ${maxRecentViews}, Akun: ${accountDailyViews}). Slot 2 & 3 dibuka untuk giring opini ke web katalog jualan-gue.vercel.app (Slot 1 tetap 100% organik kejar insight).`,
+        quota: q,
+        allowedSlots: q >= 2 ? [2, 3] : [3],
+        reason: `Viral surge aktif (Max: ${maxRecentViews}, Akun: ${accountDailyViews}). Slot ${q >= 2 ? '2 & 3' : '3'} dibuka untuk web katalog bio jualan-gue.vercel.app (Slot 1 tetap 100% organik).`,
         metrics: { maxRecentViews, avgRecentViews, maxRecentReplies, accountDailyViews, latestPostViews }
       };
     }
 
-    // TIER 2: MOMENTUM (1 Slot: Slot 3 Malam Prime Time)
-    if (maxRecentViews >= 500 || avgRecentViews >= 250 || maxRecentReplies >= 8) {
+    // TIER 2: MOMENTUM (Slot 3 Malam Prime Time)
+    if (maxRecentViews >= 250 || avgRecentViews >= 120 || maxRecentReplies >= 5) {
+      const q = dirQuota || 1;
       return {
         tier: 'MOMENTUM',
-        quota: 1,
-        allowedSlots: [3],
-        reason: `Traksi momentum mulai kebentuk (Max views: ${maxRecentViews}, Avg: ${avgRecentViews}, Replies: ${maxRecentReplies}). Kuota 1 slot (Slot 3 Malam) untuk giring opini halus ke web katalog jualan-gue.vercel.app.`,
+        quota: q,
+        allowedSlots: q >= 2 ? [2, 3] : [3],
+        reason: `Momentum terbentuk (Max views: ${maxRecentViews}, Avg: ${avgRecentViews}, Replies: ${maxRecentReplies}). Bio-catalog anchor aktif pada Slot ${q >= 2 ? '2 & 3' : '3'}.`,
         metrics: { maxRecentViews, avgRecentViews, maxRecentReplies, accountDailyViews, latestPostViews }
       };
     }
 
-    // TIER 1: BASELINE (Insight-First Mode: 0 slot jualan di utas utama)
+    // TIER 1: BASELINE (Unlock deadlock <500 views: 1 bio-catalog anchor aman di Slot 3 Malam; Slide 1 tetap 100% zero-link!)
     return {
       tier: 'BASELINE',
-      quota: 0,
-      allowedSlots: [],
-      reason: `Mode Kejar Insight Dulu (Max views: ${maxRecentViews} < 500). 100% slot fokus kejar views & interaksi organik tanpa jualan di utas utama. Produk tetap disiapkan untuk susulan (bump/reply) kalau views naik menuju web katalog jualan-gue.vercel.app.`,
+      quota: 1,
+      allowedSlots: [3],
+      reason: `Baseline bio-catalog anchor (Max views: ${maxRecentViews}). Slot 1-2 tetap 100% organik; Slot 3 Malam mengarahkan halus ke web katalog bio jualan-gue.vercel.app di Slide 2/Bumper (zero link di Slide 1).`,
       metrics: { maxRecentViews, avgRecentViews, maxRecentReplies, accountDailyViews, latestPostViews }
     };
   } catch (err) {
     return {
       tier: 'BASELINE',
-      quota: 0,
-      allowedSlots: [],
-      reason: `Fallback fail-safe tanpa iklan: ${err.message}`,
+      quota: 1,
+      allowedSlots: [3],
+      reason: `Fallback aman Slot 3 bio-catalog anchor: ${err.message}`,
       metrics: {}
     };
   }

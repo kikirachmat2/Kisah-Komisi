@@ -6,6 +6,23 @@ const { publishTextPost, getActiveAccessToken } = require('./threads');
 const { consultZuraForBump, isSystemPaused } = require('./zuraGatekeeper');
 
 function getAdaptiveBumpConfig() {
+  let urgentIds = [];
+  let surgeThreshold = 45;
+  let minTractionViews = null;
+  let forceBioCatalogBump = false;
+  try {
+    const { readCeoDirectivesForKisahKomisi } = require('./zuraGatekeeper');
+    const ceoDir = typeof readCeoDirectivesForKisahKomisi === 'function' ? readCeoDirectivesForKisahKomisi() : {};
+    if (Number.isFinite(Number(ceoDir.surgeThresholdViews))) {
+      surgeThreshold = Math.max(20, Math.min(250, Math.round(Number(ceoDir.surgeThresholdViews))));
+    }
+    if (Number.isFinite(Number(ceoDir.minBumpTractionViews))) {
+      minTractionViews = Math.max(8, Math.min(80, Math.round(Number(ceoDir.minBumpTractionViews))));
+    }
+    if (typeof ceoDir.forceBioCatalogBump === 'boolean') {
+      forceBioCatalogBump = ceoDir.forceBioCatalogBump;
+    }
+  } catch (e) {}
   const candidates = [
     process.env.ZURA_ADAPTIVE_CONFIG_PATH,
     '/home/ubuntu/zura-core/data/zura_adaptive_config.json',
@@ -17,15 +34,20 @@ function getAdaptiveBumpConfig() {
       if (fs.existsSync(cfgPath)) {
         const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
         const secondCfg = parsed?.second_account || {};
-        const ids = Array.isArray(secondCfg.urgent_bump_story_ids)
+        urgentIds = Array.isArray(secondCfg.urgent_bump_story_ids)
           ? secondCfg.urgent_bump_story_ids.map(Number).filter(Number.isFinite)
           : [];
-        const surgeThreshold = Number(secondCfg.surge_threshold_views) || 80;
-        return { urgentIds: ids, surgeThreshold };
+        if (Number(secondCfg.surge_threshold_views) > 0 && surgeThreshold === 45) {
+          surgeThreshold = Math.max(20, Math.min(250, Number(secondCfg.surge_threshold_views)));
+        }
+        break;
       }
     } catch (e) {}
   }
-  return { urgentIds: [], surgeThreshold: 80 };
+  const effectiveMinTraction = minTractionViews !== null
+    ? minTractionViews
+    : Math.max(10, Math.round(surgeThreshold * 0.25));
+  return { urgentIds, surgeThreshold, minTractionViews: effectiveMinTraction, forceBioCatalogBump };
 }
 
 /**
@@ -62,10 +84,14 @@ async function generateBumpUpdate(story) {
       } catch (e) {}
     }
 
-    const { surgeThreshold } = getAdaptiveBumpConfig();
-    const isSurgeAffiliate = (Number(story.views || 0) >= surgeThreshold || Number(story.replies || 0) >= 5) && Boolean(story.product_name);
-    if (isSurgeAffiliate) {
-      console.log(`[ThreadBumper] 🚀 SURGE KATALOG WEB AKTIF! Thread tembus ${story.views} views / ${story.replies} replies. Menyiapkan balasan pengarah opini...`);
+    const { surgeThreshold, minTractionViews, forceBioCatalogBump } = getAdaptiveBumpConfig();
+    const views = Number(story.views || 0);
+    const replies = Number(story.replies || 0);
+    const likes = Number(story.likes || 0);
+    const isSurgeAffiliate = views >= surgeThreshold || replies >= 3 || likes >= 5;
+    const forceAffiliate = isSurgeAffiliate || Boolean(forceBioCatalogBump && (views >= minTractionViews || replies >= 1 || likes >= 2));
+    if (forceAffiliate) {
+      console.log(`[ThreadBumper] 🚀 SURGE KATALOG WEB AKTIF! views=${views} replies=${replies} likes=${likes}. Menyiapkan balasan pengarah opini...`);
     }
 
     const zuraBump = await consultZuraForBump({
@@ -73,10 +99,11 @@ async function generateBumpUpdate(story) {
       topic: story.topic,
       rootPart,
       lastPart,
-      views: Number(story.views || 0),
-      replies: Number(story.replies || 0),
+      views,
+      replies,
       productName: story.product_name || '',
-      productUrl: story.product_url || ''
+      productUrl: story.product_url || '',
+      forceAffiliate
     });
 
     if (zuraBump && isValidBump(zuraBump)) {
@@ -110,13 +137,13 @@ async function executeThreadBump(userId) {
     return null;
   }
 
-  const { urgentIds, surgeThreshold } = getAdaptiveBumpConfig();
+  const { urgentIds, surgeThreshold, minTractionViews } = getAdaptiveBumpConfig();
   const earlyCandidate = db.getLatestPublishedStoryUnbumped(0.25, 24.0);
   let targetStory = null;
 
   if (
     earlyCandidate &&
-    (Number(earlyCandidate.views || 0) >= surgeThreshold || Number(earlyCandidate.replies || 0) >= 5 || urgentIds.includes(Number(earlyCandidate.id)))
+    (Number(earlyCandidate.views || 0) >= surgeThreshold || Number(earlyCandidate.replies || 0) >= 3 || Number(earlyCandidate.likes || 0) >= 5 || urgentIds.includes(Number(earlyCandidate.id)))
   ) {
     console.log(
       `[ThreadBumper] 🚀 VIRAL SPIKE OVERRIDE! Cerita #${earlyCandidate.id} (${earlyCandidate.views} views) disundul cepat (<1.5h wait bypassed)!`
@@ -133,9 +160,9 @@ async function executeThreadBump(userId) {
 
   const bumpViews = Number(targetStory.views || 0);
   const bumpReplies = Number(targetStory.replies || 0);
-  const minTractionViews = Math.max(20, Math.round(surgeThreshold * 0.3));
-  if (bumpViews < minTractionViews && bumpReplies < 1 && !urgentIds.includes(Number(targetStory.id))) {
-    console.log(`[ThreadBumper] Skip bump Cerita #${targetStory.id} (views=${bumpViews}, replies=${bumpReplies} belum mencapai minimum traction ${minTractionViews} views / 1 reply).`);
+  const bumpLikes = Number(targetStory.likes || 0);
+  if (bumpViews < minTractionViews && bumpReplies < 1 && bumpLikes < 2 && !urgentIds.includes(Number(targetStory.id))) {
+    console.log(`[ThreadBumper] Skip bump Cerita #${targetStory.id} (views=${bumpViews}, replies=${bumpReplies}, likes=${bumpLikes} belum mencapai minimum traction ${minTractionViews} views / 1 reply / 2 likes).`);
     return null;
   }
 

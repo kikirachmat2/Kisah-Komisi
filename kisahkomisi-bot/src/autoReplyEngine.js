@@ -169,7 +169,7 @@ function sanitizeReply(text, recentReplies = [], opts = {}) {
 function detectCommentArchetype(text) {
   const lower = (text || '').toLowerCase();
 
-  if (/beli\s*di\s*mana|spill\s*(link|toko|produk|barang|merk)|link(nya)?\s*(dong|mana|kak|bang|min|ada)|ada\s*link(nya)?|minta\s*link|merk\s*apa|nama\s*(produk|barang|toko)nya|checkout\s*di\s*mana|rekomendasi\s*link/i.test(lower)) {
+  if (/beli\s*di\s*mana|belidimana|spill\s*(link|toko|produk|barang|merk|dong)|link(nya)?\s*(dong|mana|kak|bang|min|ada)|ada\s*link(nya)?|minta\s*link|merk\s*apa|pak(e|ai)\s*merk\s*apa|yg\s*dipak(e|ai)\s*apa|nama\s*(produk|barang|toko)nya|tokonya\s*apa|harganya\s*(berapa|brp)|katalog|cek\s*di\s*mana|checkout\s*di\s*mana|rekomendasi\s*link/i.test(lower)) {
     return 'PRODUCT_INQUIRY';
   }
   if (/ujung|jualan|promo|shopee|affiliate|iklan|komisi|endorse|dagang/i.test(lower)) {
@@ -256,7 +256,7 @@ TUGAS: Tuliskan SATU (1) BALASAN SINGKAT (4 - 14 KATA).
 ATURAN MUTLAK:
 1. WAJIB nyambung dengan isi postingan & komentarnya. Jangan paksakan topik kosan/gaji jika postingannya bukan tentang itu.
 2. DILARANG bertanya balik (TANPA tanda tanya "?").
-3. DILARANG menyisipkan link, URL, nama toko, atau promosi produk apa pun.
+3. ${archetype === 'PRODUCT_INQUIRY' ? 'Boleh menyebut katalog bio jualan-gue.vercel.app (TANPA http/https dan TANPA URL/nama toko Shopee mentah).' : 'DILARANG menyisipkan link, URL, nama toko, atau promosi produk apa pun.'}
 4. DILARANG gaya CS atau mengaku AI/bot/fiksi.
 5. Output HANYA kalimat balasan langsung tanpa tanda kutip. Huruf kecil santai.
 `;
@@ -375,13 +375,17 @@ async function runAutoEngagementScan(userId) {
         if (db.hasRepliedToUserInMedia(story.threads_media_id, comment.username)) continue;
         if (db.hasRepliedToUserRecently && db.hasRepliedToUserRecently(comment.username, USER_COOLDOWN_HOURS)) continue;
 
+        const archetype = detectCommentArchetype(textTrim);
+        const isWarmBuyer = archetype === 'PRODUCT_INQUIRY';
         const commentTime = new Date(comment.timestamp).getTime();
         if (Number.isNaN(commentTime)) continue;
         const ageMinutes = (now - commentTime) / (1000 * 60);
-        const minAge = getDeterministicMinAgeMinutes(comment.id);
+        const minAge = isWarmBuyer ? 5 : getDeterministicMinAgeMinutes(comment.id);
         if (ageMinutes < minAge || ageMinutes > (MAX_COMMENT_AGE_HOURS * 60)) continue;
 
-        if (!isCommentSafe(textTrim, comment.username)) {
+        const hasSpamUrl = /(?:https?:\/\/|www\.|\.(?:com|id|co\.id|ly|me)\/)/i.test(textTrim);
+        const isWarmBuyerSafe = isWarmBuyer && !hasSpamUrl && !TOXIC_KEYWORDS.some(w => new RegExp(`\\b${w}\\b`, 'i').test(textTrim.toLowerCase())) && !PROMPT_INJECTION_KEYWORDS.some(w => textTrim.toLowerCase().includes(w)) && !PHONE_WA_RE.test(textTrim) && !SPAM_HANDLE_RE.test(String(comment.username || '').toLowerCase().replace(/^@/, ''));
+        if (!isWarmBuyerSafe && !isCommentSafe(textTrim, comment.username)) {
           if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: 'unsafe_or_spam' });
           continue;
         }
@@ -393,12 +397,13 @@ async function runAutoEngagementScan(userId) {
           .replace(/\s+/g, ' ')
           .trim();
         const words = alphaOnly ? alphaOnly.split(' ').filter(Boolean) : [];
-        if (alphaOnly.length < 15 || words.length < 4 || LOW_EFFORT_FILLER_RE.test(alphaOnly)) {
+        const minAlpha = isWarmBuyer ? 6 : 15;
+        const minWords = isWarmBuyer ? 2 : 4;
+        if (alphaOnly.length < minAlpha || words.length < minWords || (!isWarmBuyer && LOW_EFFORT_FILLER_RE.test(alphaOnly))) {
           if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: 'low_effort' });
           continue;
         }
 
-        const archetype = detectCommentArchetype(textTrim);
         if (archetype === 'BOT_ACCUSATION') {
           if (db.logSkippedComment) db.logSkippedComment({ commentId: comment.id, threadsMediaId: story.threads_media_id, authorUsername: comment.username, reason: `ignored_${archetype.toLowerCase()}` });
           continue;
