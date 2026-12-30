@@ -271,7 +271,9 @@ async function consultZuraForReply(replyData) {
     post_content: replyData.postContent || '',
     commenter: replyData.commenter || 'warganet',
     comment_text: replyData.commentText || '',
-    draft_reply: replyData.draftReply || ''
+    draft_reply: replyData.draftReply || '',
+    allow_bio_catalog: Boolean(replyData.allowBioCatalog),
+    archetype: replyData.archetype || ''
   };
 
   const verdict = await invokeZuraCLI('--reply', payload);

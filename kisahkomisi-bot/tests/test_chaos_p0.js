@@ -72,7 +72,7 @@ function testLlmPoolVerifiedModelsAndLogging() {
   // Live-verified Dec 2026 models ONLY (gemini-2.5-* & llama-3.3-70b-versatile are retired 404!)
   assert(!lp.includes('gemini-2.5-'), 'Must NOT use retired gemini-2.5-* models');
   assert(!lp.includes('llama-3.3-70b-versatile'), 'Must NOT use retired llama-3.3-70b-versatile');
-  assert(lp.includes('gemini-3.5-flash-lite') && lp.includes('gemini-3.7-flash'), 'Must use live Gemini 3.5/3.7 models');
+  assert(lp.includes('gemini-3.5-flash-lite') && lp.includes('gemini-3-flash-preview'), 'Must use live Gemini 3.x models');
   assert(lp.includes('openai/gpt-oss-120b') && lp.includes('qwen/qwen3.8-27b'), 'Must use live Groq models');
   assert(lp.includes('consumeDailyLlmBudget'), 'Must enforce daily LLM call ceiling');
   assert(lp.includes('_callZuraLocalBroker'), 'llmPool must fallback to ZuraLocalBroker');
@@ -126,6 +126,22 @@ function testWave4CeoDirectivesAndFunnelUnlock() {
 
   // 4. threadBumper accepts likes & forwards forceAffiliate
   assert(tb.includes('forceAffiliate') && tb.includes('bumpLikes'), 'threadBumper must check likes and forward forceAffiliate');
+
+  // 5. index.js has zero undefined growthEngine. calls and protects Prime-Time Slot 3
+  const idxSrc = fs.readFileSync(path.join(SRC, 'index.js'), 'utf8');
+  assert(idxSrc.includes('const growthEngine = require(\'./growthEngine\')'), 'index.js must bind growthEngine');
+  assert(idxSrc.includes('const minCatchUpHour = maxPostsPerDay <= 1 ? 21'), 'QuotaCatchUp must not hijack Slot 3 at 10:15 WIB');
+
+  // 6. editorialBoard uses smartTrimComplete instead of raw .slice(0, 220)
+  const ebSrc = fs.readFileSync(path.join(SRC, 'editorialBoard.js'), 'utf8');
+  assert(ebSrc.includes('smartTrimComplete') && !ebSrc.includes('.slice(0, 220)'), 'editorialBoard must not chop words with .slice(0, 220)');
+
+  // 7. socialRadar supports both samples and items
+  const srSrc = fs.readFileSync(path.join(SRC, 'socialRadar.js'), 'utf8');
+  assert(srSrc.includes('data?.items') && srSrc.includes('w.text'), 'socialRadar must support items + text schema');
+
+  // 8. autoReplyEngine forwards allowBioCatalog for PRODUCT_INQUIRY
+  assert(arSrc.includes("allowBioCatalog: archetype === 'PRODUCT_INQUIRY'"), 'autoReplyEngine must pass allowBioCatalog');
 }
 
 testIndexZuraVetoAndLockBeforeJitter();

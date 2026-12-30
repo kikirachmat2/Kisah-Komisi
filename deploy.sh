@@ -2,28 +2,24 @@
 set -e
 
 SERVER_USER="${VPS_USER:-ubuntu}"
-SERVER_IP="${VPS_HOST:-152.69.218.198}"
-SSH_KEY="${SSH_KEY_PATH:-$HOME/.ssh/manake_singapore}"
+SERVER_IP="${VPS_HOST:-213.35.118.26}"
+SSH_KEY="${SSH_KEY_PATH:-$HOME/Documents/Web Develop/Server Singapore/Lazarus/ssh-key-Lazarus.key}"
 REMOTE_DIR="/home/ubuntu/kisahkomisi-bot"
 
-echo "🚀 [1/3] Syncing code to Server 1 (SG1)..."
-rsync -avz -e "ssh -i $SSH_KEY" \
+echo "🚀 [1/3] Syncing code to SG2 Executor ($SERVER_IP)..."
+rsync -avz -e "ssh -i \"$SSH_KEY\"" \
   --exclude 'node_modules' \
   --exclude '.env' \
   --exclude '.git' \
   --exclude 'data/*.db*' \
-  ./kisahkomisi-bot/ "$SERVER_USER@$SERVER_IP:$REMOTE_DIR/"
+  ./kisahkomisi-bot/ "$SERVER_USER@$SERVER_IP:$REMOTE_DIR/kisahkomisi-bot/"
 
-echo "📦 [2/3] Installing dependencies & reloading PM2..."
+echo "📦 [2/3] Installing dependencies & restarting kisahkomisi-bot.service..."
 ssh -i "$SSH_KEY" "$SERVER_USER@$SERVER_IP" "bash -s" << 'REMOTE_SCRIPT'
   cd /home/ubuntu/kisahkomisi-bot
   npm install --omit=dev
-  if pm2 describe kisahkomisi-bot > /dev/null 2>&1; then
-    echo "🔄 Reloading PM2 process..."
-    pm2 reload kisahkomisi-bot
-  else
-    echo "⚡ PM2 process not running yet. Make sure .env is configured first."
-  fi
+  sudo systemctl restart kisahkomisi-bot.service
+  systemctl is-active kisahkomisi-bot.service
 REMOTE_SCRIPT
 
 echo "✅ Deployment finished successfully!"

@@ -67,16 +67,18 @@ const { generateStory, processAnonymousStory } = require('./aiStory');
 const { replenishStockBuffer, produceCuratedStory, auditAffiliateLinks } = require('./editorialBoard');
 const { scanThreadsViralTrends, getActiveViralWaves } = require('./socialRadar');
 const { startFleetHeartbeat, stopFleetHeartbeat, isSystemPaused, consultZuraForStory } = require('./zuraGatekeeper');
-const { 
-  trackAllInsights, 
-  analyzePerformanceAndStrategize, 
+const growthEngine = require('./growthEngine');
+const {
+  trackAllInsights,
+  analyzePerformanceAndStrategize,
   generateInsightReportMarkdown,
   syncNicheAnalytics,
   evaluateAndLockWinningNiches,
   chooseAdaptiveFormat,
   getKpiProgress,
-  getFormatHitRates
-} = require('./growthEngine');
+  getFormatHitRates,
+  getAdaptiveAffiliateStatus
+} = growthEngine;
 const { 
   publishStoryToThreads,
   publishTextPost,
@@ -1457,12 +1459,15 @@ function resolveSlotFormat(dateStr, slotConf) {
   const { enforcedSlideCount, zeroTopicLock, microAffiliateCadenceDays } = getSecondAccountAdaptiveLimits();
   if (zeroTopicLock) {
     const dayNum = Math.floor(new Date(dateStr + "T00:00:00Z").getTime() / 86400000);
-    const cadence = Math.max(1, Math.min(5, Number(microAffiliateCadenceDays || 2)));
-    const affStatus = growthEngine.getAdaptiveAffiliateStatus ? growthEngine.getAdaptiveAffiliateStatus() : { allowedSlots: [3] };
+    const affStatus = getAdaptiveAffiliateStatus();
+    const defaultCadence = affStatus.tier === 'BASELINE' ? 4 : (affStatus.tier === 'MOMENTUM' ? 2 : 1);
+    const cadence = Math.max(1, Math.min(5, Number(microAffiliateCadenceDays || defaultCadence)));
     const slotAllowed = Boolean(slotConf && slotConf.hasAffiliate && Array.isArray(affStatus.allowedSlots) && affStatus.allowedSlots.includes(slotConf.slotNumber));
-    const targetFmt = (slotAllowed && (cadence === 1 || dayNum % cadence === 0)) ? 'micro_affiliate' : 'wave_native';
+    const lastPub = (db.getRecentPublishedStories ? db.getRecentPublishedStories(1) : [])[0];
+    const lastWasAff = Boolean(lastPub && lastPub.format_type === 'micro_affiliate');
+    const targetFmt = (slotAllowed && !lastWasAff && (cadence === 1 || dayNum % cadence === 0)) ? 'micro_affiliate' : 'wave_native';
     db.setSetting(key, targetFmt);
-    console.log(`[ZeroTopicTakeover] Slot ${slotConf.slotNumber} (${dateStr}) → format "${targetFmt}" (cadence=${cadence}d)`);
+    console.log(`[ZeroTopicTakeover] Slot ${slotConf.slotNumber} (${dateStr}) → format "${targetFmt}" (cadence=${cadence}d, tier=${affStatus.tier})`);
     return targetFmt;
   }
 
@@ -1891,11 +1896,12 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJ
       db.markStoryPublished(story.id, postId, lastId, permalink);
       try {
         const slopPost = humanizerCritic.detectSlop(firstSlide || '');
-        const affNow = growthEngine.getAdaptiveAffiliateStatus ? growthEngine.getAdaptiveAffiliateStatus() : { quota: 1 };
+        const affNow = getAdaptiveAffiliateStatus();
         humanizerCritic.writeBotBusStatus('kisahkomisi', {
           last_publish_at: Date.now() / 1000,
           today_published: todayWibCount + 1,
           daily_target: maxPostsPerDay,
+          date_wib: dateStr,
           preview_by: 'zura_autonomous',
           preview_passed: zuraPreviewPassed,
           preview_attempts: previewAttempts,
@@ -1904,7 +1910,9 @@ async function executeScheduledPosting(slotTime, label, slotNumber = null, skipJ
           cold_start_mode: Number(affNow.quota || 0) === 0,
           cooldown_active: false,
         });
-      } catch (_) {}
+      } catch (busErr) {
+        console.warn('[BusHeartbeat] component=kisahkomisi_bus error=' + busErr.message);
+      }
 
       if (isCliffhangerCandidate && remainingSlides.length > 0) {
         if (db.savePendingCliffhanger) {
@@ -2407,7 +2415,8 @@ cron.schedule('15 10,14,18,21 * * *', async () => {
       ? Date.parse(todayPubs[0].published_at.includes('T') ? todayPubs[0].published_at : todayPubs[0].published_at.replace(' ', 'T') + 'Z')
       : 0;
     const hoursSinceLast = lastPubMs ? (Date.now() - lastPubMs) / 3600000 : 99;
-    if ((todayPubs.length === 0 && wibHour >= 10) || hoursSinceLast >= 3.0) {
+    const minCatchUpHour = maxPostsPerDay <= 1 ? 21 : (maxPostsPerDay === 2 ? 14 : 10);
+    if ((todayPubs.length === 0 && wibHour >= minCatchUpHour) || (maxPostsPerDay > 1 && hoursSinceLast >= 3.0)) {
       const targetSlotNum = maxPostsPerDay === 1 ? 3 : (maxPostsPerDay === 2 ? Math.min(3, Math.max(2, todayPubs.length + 2)) : Math.min(3, todayPubs.length + 1));
       const slotConf = DAILY_SLOTS.find(s => s.slotNumber === targetSlotNum) || DAILY_SLOTS[DAILY_SLOTS.length - 1];
       if (db.getSetting(`VETO_SLOT_${dateStr}_${slotConf.time}`) === 'vetoed') return;
@@ -2466,15 +2475,18 @@ function emitKisahKomisiHeartbeat() {
       const isoUtc = r.published_at.includes('T') ? r.published_at : r.published_at.replace(' ', 'T') + 'Z';
       return new Date(isoUtc).toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }) === dateStr;
     }).length;
-    const affNow = growthEngine.getAdaptiveAffiliateStatus ? growthEngine.getAdaptiveAffiliateStatus() : { quota: 1 };
+    const affNow = getAdaptiveAffiliateStatus();
     humanizerCritic.writeBotBusStatus('kisahkomisi', {
       daemon: true,
       cold_start_mode: Number(affNow.quota || 0) === 0,
       today_published: todayWibCount,
       daily_target: maxPostsPerDay,
+      date_wib: dateStr,
       preview_by: 'zura_autonomous',
     });
-  } catch (_) {}
+  } catch (hbErr) {
+    console.warn('[BusHeartbeat] component=kisahkomisi_bus error=' + hbErr.message);
+  }
 }
 emitKisahKomisiHeartbeat();
 setInterval(emitKisahKomisiHeartbeat, 600000);

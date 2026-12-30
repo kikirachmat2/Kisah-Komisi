@@ -27,9 +27,9 @@ function consumeDailyLlmBudget(limit = Number(process.env.MAX_DAILY_LLM_CALLS ||
 
 const VERIFIED_GEMINI_MODELS = () => [
   process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-  'gemini-3.7-flash',
   'gemini-3.1-flash-lite',
-  'gemini-flash-latest',
+  'gemini-3-flash-preview',
+  'gemini-flash-lite-latest',
 ];
 
 const VERIFIED_GROQ_MODELS = () => [
@@ -142,6 +142,9 @@ async function _callGeminiRR(prompt, opts = {}) {
       } catch (err) {
         console.warn(`[llmPool] component=gemini bucket=${bucket} model=${model} error=${err.message}`);
         tripCooldown(`${bucket}:${model}`, 500);
+        if (/abort|timeout/i.test(String(err.message || ''))) {
+          _cooldowns.set(`model:${model}`, Date.now() + 90 * 1000);
+        }
       }
     }
   }
@@ -155,13 +158,18 @@ async function _callGroqRR(prompt, opts = {}) {
   const temp = opts.temperature ?? 0.7;
   const jsonMode = Boolean(opts.jsonMode);
 
+  const rawPrompt = String(prompt || '');
+  const safePrompt = rawPrompt.length > 12000
+    ? `${rawPrompt.slice(0, 9000)}\n...[trimmed]...\n${rawPrompt.slice(-2800)}`
+    : rawPrompt;
+
   for (const idx of orderedIndices('groq', keys.length)) {
     const bucket = `groq:${idx}`;
     if (isOnCooldown(bucket)) continue;
     for (const model of models) {
       if (isOnCooldown(`model:${model}`) || isOnCooldown(`${bucket}:${model}`)) continue;
       try {
-        const body = { model, messages: [{ role: 'user', content: prompt }], temperature: temp };
+        const body = { model, messages: [{ role: 'user', content: safePrompt }], temperature: temp };
         if (jsonMode) body.response_format = { type: 'json_object' };
         if (model.includes('qwen')) body.reasoning_effort = 'none';
         let res = await fetch('https://api.groq.com/openai/v1/chat/completions', {

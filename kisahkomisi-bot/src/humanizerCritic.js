@@ -77,7 +77,7 @@ function readSocialStrategy(strategyPath = '/var/lib/lazarus-bus/zura-out/social
   try {
     if (fs.existsSync(strategyPath)) return JSON.parse(fs.readFileSync(strategyPath, 'utf-8'));
   } catch (_) {}
-  return { champion: { format: 'tech_radar_story', allocation_pct: 70 }, challenger: { format: 'micro_affiliate', allocation_pct: 30 } };
+  return { champion: { format: 'wave_native', allocation_pct: 70 }, challenger: { format: 'micro_affiliate', allocation_pct: 30 } };
 }
 
 async function critiqueAndHumanize(draftText = '', recentTexts = [], context = {}) {
@@ -94,33 +94,17 @@ async function critiqueAndHumanize(draftText = '', recentTexts = [], context = {
   }
 
   if (slop.isSlop || similarity.duplicate || risk.riskScore >= 7) {
-    const apiKey = (process.env.GEMINI_API_KEY || '').split(',')[0].trim();
-    if (apiKey && typeof fetch === 'function') {
-      const models = ['gemini-3.5-flash-lite', 'gemini-3.7-flash', 'gemini-flash-latest'];
-      for (const model of models) {
-        try {
-          const res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-              signal: AbortSignal.timeout(10000),
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: `Rewrite naturally in Indonesian without AI clichés or hard-sell tone. Keep it concise:\n\n${text}` }] }],
-              }),
-            }
-          );
-          if (!res.ok) continue;
-          const data = await res.json();
-          const out = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-          if (out) {
-            text = out;
-            rewritten = true;
-            break;
-          }
-        } catch (_) {}
+    try {
+      const { callFastText } = require('./llmPool');
+      const aiRes = await callFastText(
+        `Rewrite naturally in Indonesian without AI clichés or hard-sell tone. Keep it concise:\n\n${text}`,
+        { temperature: 0.5, maxTokens: 512, timeoutMs: 9000 }
+      );
+      if (aiRes && aiRes.text) {
+        text = aiRes.text.trim();
+        rewritten = true;
       }
-    }
+    } catch (_) {}
     if (!rewritten) {
       text = text.replace(/di era digital|mari kita bahas|sebagai kesimpulan|tidak dapat dipungkiri/gi, '').replace(/\s{2,}/g, ' ').trim();
       rewritten = true;
@@ -159,7 +143,8 @@ function deterministicCleanDraft(title = '', text = '', options = {}) {
   }
   cleanText = cleanText.replace(/\s{2,}/g, ' ').trim();
   if (cleanText.length > 480) {
-    cleanText = cleanText.slice(0, 477).trim() + '...';
+    const { smartTrimComplete } = require('./llmPool');
+    cleanText = smartTrimComplete(cleanText, 480);
   }
 
   let cleanTitle = String(title || '').trim();

@@ -72,3 +72,18 @@ Persistent technical memory for `@kikipunyacerita` content engine, deterministic
 - **Fix/Change**: Added fail-open TTL+clamped `readCeoDirectivesForKisahKomisi()` + forwarded `force_affiliate`; unlocked Slot 3 bio-catalog anchor at `BASELINE` (`quota: 1, allowedSlots: [3]`, Slide 1 100% zero-link per `STRATEGY_RULES.md` Rule 1); switched cadence default `5 -> 2` (or `1` via CEO directive); populated contextual product metadata on `wave_native`; taught `editorialBoard.js` native `jualan-gue.vercel.app` bio reply; lowered `threadBumper` threshold `80 -> 45`, accepted `likes >= 2`, forwarded `forceAffiliate`; triaged `PRODUCT_INQUIRY` before length/non-URL spam checks (5m minAge, still blocking real URLs/WA/toxic/injection) & fixed L259 contradiction.
 - **Verification Proof**: `node --check src/*.js`, `KISAH_KOMISI_CHAOS_P0_PASS: 7/7`, `KISAH_KOMISI_UNFREEZE_TESTS_PASSED`, SG2 pull & `kisahkomisi-bot.service` active.
 - **Next-Level Upgrade Proposal**: Track bio-catalog click-through events (`?sub_id=`) from `jualan-gue.vercel.app` back into `kisahkomisi.db` so Zura optimizes hooks by real CTR, not views alone.
+
+---
+
+### 2026-12-30 | `Kisah Komisi` | P0 `growthEngine` Crash Fix, Prime-Time Protection, Clean Trimming & Funnel Unlock
+- **Files**: `kisahkomisi-bot/src/index.js`, `src/llmPool.js`, `src/humanizerCritic.js`, `src/editorialBoard.js`, `src/database.js`, `src/socialRadar.js`, `src/contentMixer.js`, `src/zuraGatekeeper.js`, `src/autoReplyEngine.js`, `deploy.sh`, `tests/test_chaos_p0.js`.
+- **Root Cause & Trace**:
+  1. `index.js` destructured `require('./growthEngine')` without binding `growthEngine`, throwing `ReferenceError: growthEngine is not defined` in Slot 3, VetoWindow, QuotaCatchUp, and the 10m heartbeat (`kisahkomisi.json` stale 33.2h).
+  2. `QuotaCatchUp` fired at `10:15 WIB` even when `maxPostsPerDay=1` (Slot 3 `19:45 WIB`), hijacking prime-time reach.
+  3. `editorialBoard.js` chopped `micro_affiliate` posts mid-word with `.slice(0, 220)`, `database.js` seeded a duplicate Shopee URL, and `autoReplyEngine.js` -> `zuraGatekeeper.js` didn't forward `allowBioCatalog` for `PRODUCT_INQUIRY` warm buyers.
+  4. `llmPool.js` & `humanizerCritic.js` called dead/hanging `gemini-3.7-flash` / `gemini-flash-latest`.
+- **Fix**: Bound `growthEngine`, logged bus heartbeat errors, set `minCatchUpHour = 21` for 1-post/day mode, replaced `.slice(0, 220)` with `smartTrimComplete`, added `syncCatalogFromZuraAdaptiveConfig()`, supported `samples`/`items` in `socialRadar.js`, forwarded `allowBioCatalog`, updated live Gemini 3.x models + 12KB Groq trim.
+- **Verification**: `node --check src/*.js` PASS; `test_chaos_p0.js` PASS (7/7), `test_llm_pool.js` PASS, `test_vera_unfreeze.js` PASS.
+- **Upgrade Next**:
+  1. Schedule Shopee Affiliate CSV conversion import so `product_bank.total_commission` auto-weights top-converting items.
+  2. Add 1-click Telegram `/sync_catalog` command to pull newly verified `jualan-gue.vercel.app` products on demand.

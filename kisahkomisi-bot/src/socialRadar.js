@@ -87,7 +87,7 @@ function buildLightweightDeliveryDna(sample = {}) {
 }
 
 function normalizeValidatedWave(w = {}) {
-  const sourceSnippet = String(w.source_snippet || w.snippet || w.headline || '').trim();
+  const sourceSnippet = String(w.source_snippet || w.snippet || w.text || w.headline || '').trim();
   if (!sourceSnippet || sourceSnippet.length < 24) return null;
 
   const permalink = String(w.permalink || '').trim();
@@ -174,7 +174,9 @@ function loadZuraValidatedWaves(maxAgeHours = 6) {
     try {
       if (!isFreshFile(ip, Math.max(maxAgeHours, 72))) continue;
       const data = JSON.parse(fs.readFileSync(ip, 'utf8'));
-      const samples = Array.isArray(data?.samples) ? data.samples : [];
+      const samples = Array.isArray(data?.samples)
+        ? data.samples
+        : (Array.isArray(data?.items) ? data.items : []);
       const normalized = samples.map(normalizeValidatedWave).filter(Boolean);
       if (normalized.length > 0) return normalized;
     } catch (_) {}

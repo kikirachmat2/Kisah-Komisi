@@ -3,7 +3,7 @@ const { generateStory, TOPICS } = require('./aiStory');
 const { buildCognitiveTuningContext, getAdaptivePriorityTopics } = require('./growthEngine');
 const { getActiveViralWaves, scanThreadsViralTrends } = require('./socialRadar');
 const { consultZuraForStory } = require('./zuraGatekeeper');
-const { callSmartJson } = require('./llmPool');
+const { callSmartJson, smartTrimComplete } = require('./llmPool');
 
 // Mutex lock agar proses pengisian stok tidak tumpang tindih
 let isReplenishing = false;
@@ -474,8 +474,11 @@ async function produceCuratedStory(options = null) {
     throw new Error('Semua percobaan wave_native ditolak dedup / Zura Gatekeeper.');
   }
 
-  // Micro-affiliate 1-slide root (tanpa URL) + 1 reply natural berisi product_url dari product_bank
+  // Micro-affiliate 1-slide root (tanpa URL) + 1 reply natural berisi bio catalog link
   if (formatType === 'micro_affiliate') {
+    if (typeof db.syncCatalogFromZuraAdaptiveConfig === 'function') {
+      try { db.syncCatalogFromZuraAdaptiveConfig(); } catch (_) {}
+    }
     const product = typeof db.getRandomProduct === 'function'
       ? db.getRandomProduct()
       : null;
@@ -487,16 +490,16 @@ async function produceCuratedStory(options = null) {
 
       try {
         const prompt = (
-          `Buat 1 pasang copy Threads Indonesia yang sangat natural untuk produk "${pName}" (kategori: ${product.category || 'umum'}).\n` +
+          `Buat 1 pasang copy Threads Indonesia yang sangat natural untuk masalah sehari-hari yang relevan dengan "${pName}" (kategori: ${product.category || 'umum'}).\n` +
           `Aturan STRICT:\n` +
-          `1. root_slide: maksimal 220 karakter, gaya cerita/opini/problem-solving santai khas Threads Indonesia, TANPA URL, TANPA kata jualan keras ("cek keranjang", "beli sekarang", "buruan checkout").\n` +
-          `2. reply_slide: 1 kalimat santai problem-solver yang mengarahkan pembaca cek katalog bio jualan-gue.vercel.app (DILARANG URL Shopee mentah atau http/https).\n` +
+          `1. root_slide: maksimal 240 karakter, gaya curhat/frustrasi kecil sehari-hari warga Threads Indonesia (huruf kecil santai). DILARANG menyebut nama produk/merk, DILARANG URL, DILARANG review/iklan.\n` +
+          `2. reply_slide: 1 kalimat santai problem-solver yang menyebut "${pName}" dan mengarahkan ke katalog bio jualan-gue.vercel.app (DILARANG URL Shopee mentah atau http/https).\n` +
           `Kembalikan JSON SAJA: {"root_slide": "...", "reply_slide": "..."}`
         );
         const llmRes = await callSmartJson(prompt);
         const parsed = (llmRes && llmRes.data && typeof llmRes.data === 'object') ? llmRes.data : llmRes;
         if (parsed && typeof parsed.root_slide === 'string' && typeof parsed.reply_slide === 'string') {
-          rootSlide = parsed.root_slide.replace(/https?:\/\/\S+/gi, '').trim().slice(0, 220);
+          rootSlide = smartTrimComplete(parsed.root_slide.replace(/https?:\/\/\S+/gi, '').trim(), 260);
           replySlide = parsed.reply_slide.trim();
         }
       } catch (err) {
@@ -505,17 +508,17 @@ async function produceCuratedStory(options = null) {
 
       if (!rootSlide || !replySlide) {
         const fallbacks = [
-          `Sering kejadian: udah nyari ke mana-mana, ternyata yang beneran kepake tiap hari malah ${pName}.`,
-          `Dulu mikir semua barang sama aja, sampai nyobain ${pName} dan baru kerasa bedanya di pemakaian harian.`,
-          `Salah satu keputusan paling nggak nyesel bulan ini: ganti ke ${pName}, simpel tapi ngaruh banget.`,
+          `sering kejadian: udah nyari ke mana-mana, ternyata yang beneran kepake tiap hari malah ${pName}.`,
+          `dulu mikir semua barang sama aja, sampai nyobain ${pName} dan baru kerasa bedanya di pemakaian harian.`,
+          `salah satu keputusan paling nggak nyesel bulan ini: ganti ke ${pName}, simpel tapi ngaruh banget.`,
         ];
         const idx = Math.floor(Math.random() * fallbacks.length);
-        rootSlide = String(product.hook || fallbacks[idx]).replace(/https?:\/\/\S+/gi, '').trim().slice(0, 220);
-        replySlide = `Buat yang nyari "${pName}", detail lengkapnya udah kutaruh di katalog bio jualan-gue.vercel.app.`;
+        rootSlide = smartTrimComplete(String(product.hook || fallbacks[idx]).replace(/https?:\/\/\S+/gi, '').trim(), 260);
+        replySlide = `buat yang nyari "${pName}", detail lengkapnya udah kutaruh di katalog bio jualan-gue.vercel.app.`;
       }
 
       const cleanNoShopee = (s) => String(s || '').replace(/https?:\/\/(?:s\.shopee\.co\.id|shope\.ee|shopee\.co\.id)\S*/gi, '').replace(/\s{2,}/g, ' ').trim();
-      const safeRoot = cleanNoShopee(rootSlide).slice(0, 220);
+      const safeRoot = smartTrimComplete(cleanNoShopee(rootSlide), 260);
       const safeReply = cleanNoShopee(replySlide || `Buat yang nyari "${pName}", detail lengkapnya udah kutaruh di web katalog bio (jualan-gue.vercel.app).`);
       const finalReply = safeReply.includes('jualan-gue.vercel.app')
         ? safeReply

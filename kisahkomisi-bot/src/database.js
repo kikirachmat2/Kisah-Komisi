@@ -308,8 +308,7 @@ function initSchema() {
   const seedTechProducts = [
     { category: 'Elektronik & Kerja', name: 'Baseus i-Wok Series Monitor Light Bar Lampu Layar Komputer', url: 'https://s.shopee.co.id/6AlvzebJ5P' },
     { category: 'Elektronik & Kerja', name: 'Delux M618DB Wireless Vertical Ergonomic Mouse Anti Pegal', url: 'https://s.shopee.co.id/7fajmPVb2m' },
-    { category: 'Kerja & Kantor', name: 'Memory Foam Keyboard Wrist Rest Pad Sandaran Tangan Empuk', url: 'https://s.shopee.co.id/5fpfOjdD6K' },
-    { category: 'Gadget & Aksesoris', name: 'UGREEN Silicone Cable Clip Organizer Manajemen Kabel Meja', url: 'https://s.shopee.co.id/7fajmPVb2m' }
+    { category: 'Kerja & Kantor', name: 'Memory Foam Keyboard Wrist Rest Pad Sandaran Tangan Empuk', url: 'https://s.shopee.co.id/5fpfOjdD6K' }
   ];
   const insertProd = db.prepare(`
     INSERT INTO product_bank (category, name, description, affiliate_url, active)
@@ -641,6 +640,40 @@ module.exports = {
 
   getAllProducts: () => {
     return db.prepare(`SELECT * FROM product_bank WHERE active = 1 ORDER BY id ASC`).all();
+  },
+
+  syncCatalogFromZuraAdaptiveConfig: (cfgPath = null) => {
+    const candidates = [
+      cfgPath,
+      process.env.ZURA_ADAPTIVE_CONFIG_PATH,
+      '/home/ubuntu/zura-core/data/zura_adaptive_config.json',
+      path.join(__dirname, '../../../Personal AI/data/zura_adaptive_config.json'),
+      path.join(__dirname, '../data/zura_adaptive_config.json')
+    ].filter(Boolean);
+    for (const p of candidates) {
+      try {
+        if (!fs.existsSync(p)) continue;
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+        const prods = parsed?.second_account?.recommended_catalog_products;
+        if (!Array.isArray(prods) || prods.length === 0) return 0;
+        let synced = 0;
+        const insertStmt = db.prepare(`
+          INSERT INTO product_bank (category, name, description, affiliate_url, active)
+          SELECT ?, ?, 'Produk katalog terverifikasi Zura', ?, 1
+          WHERE NOT EXISTS (SELECT 1 FROM product_bank WHERE affiliate_url = ?)
+        `);
+        for (const item of prods) {
+          const name = String(item?.name || '').trim();
+          const url = String(item?.affiliate_url || '').trim();
+          const cat = String(item?.category || 'Rekomendasi').trim();
+          if (!name || !url || !/^https?:\/\//i.test(url)) continue;
+          const res = insertStmt.run(cat, name, url, url);
+          if (res.changes > 0) synced++;
+        }
+        return synced;
+      } catch (_) {}
+    }
+    return 0;
   },
 
   addProduct: (name, affiliateUrl, category = 'Rekomendasi') => {

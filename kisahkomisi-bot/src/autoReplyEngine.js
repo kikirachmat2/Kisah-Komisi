@@ -463,7 +463,9 @@ async function runAutoEngagementScan(userId) {
           postContent,
           commenter: comment.username,
           commentText: comment.text,
-          draftReply: humanizedDraft
+          draftReply: humanizedDraft,
+          allowBioCatalog: archetype === 'PRODUCT_INQUIRY',
+          archetype
         });
         if (zuraApproved) {
           const finalClean = sanitizeReply(zuraApproved, recentReplies, { allowBioCatalog: archetype === 'PRODUCT_INQUIRY' });
